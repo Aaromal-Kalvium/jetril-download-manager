@@ -166,6 +166,10 @@ pub fn copied_links(html: &str) -> Result<Vec<String>, String> {
 pub fn page_files(base: &Url, page: &str) -> Vec<String> {
     let mut files = Vec::new();
     let mut seen = std::collections::HashSet::new();
+    let resolved_base = crate::html::tags(page, "base")
+        .find_map(|(_, tag)| crate::html::attribute(tag, "href"))
+        .and_then(|v| base.join(crate::html::decode(&v).trim()).ok());
+    let relative_to = resolved_base.as_ref().unwrap_or(base);
     let links = crate::html::tags(page, "a")
         .chain(crate::html::tags(page, "button"))
         .map(|(_, tag)| (false, tag));
@@ -189,7 +193,12 @@ pub fn page_files(base: &Url, page: &str) -> Vec<String> {
         else {
             continue;
         };
-        let Ok(url) = base.join(crate::html::decode(&href).trim()) else {
+        let decoded = crate::html::decode(&href);
+        let raw = decoded.trim();
+        if raw.is_empty() || raw.starts_with('#') || raw.len() > 16384 {
+            continue;
+        }
+        let Ok(url) = relative_to.join(raw) else {
             continue;
         };
         if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
@@ -210,6 +219,24 @@ pub fn page_files(base: &Url, page: &str) -> Vec<String> {
                     | "tar"
                     | "tgz"
                     | "iso"
+                    | "exe"
+                    | "msi"
+                    | "msix"
+                    | "apk"
+                    | "dmg"
+                    | "deb"
+                    | "rpm"
+                    | "torrent"
+                    | "zst"
+                    | "doc"
+                    | "docx"
+                    | "xlsx"
+                    | "pptx"
+                    | "txt"
+                    | "jpeg"
+                    | "gif"
+                    | "avi"
+                    | "aac"
                     | "pdf"
                     | "epub"
                     | "csv"
@@ -228,7 +255,7 @@ pub fn page_files(base: &Url, page: &str) -> Vec<String> {
                     | "webp"
             )
             || (ext.len() == 3 && ext.bytes().all(|b| b.is_ascii_digit()));
-        if ((url.origin() == base.origin() && file) || hosted_page(&url))
+        if ((url.origin() == base.origin() && file) || expects_file(&url))
             && seen.insert(url.to_string())
         {
             files.push(url.to_string());
@@ -374,6 +401,23 @@ fn live_listing() {
         .unwrap();
     assert!(files.iter().any(|u| u.ends_with("/Python-3.12.0.tar.xz")));
     println!("{} public files", files.len());
+}
+
+#[test]
+fn listing_base_and_file_hosts() {
+    let base = Url::parse("https://example.org/downloads/").unwrap();
+    let page = r##"<base href="../assets/"><a href="tool.MSI?key=abc!"><a href="./tool.MSI?key=abc!">
+        <a href="https://drive.google.com/file/d/abc123456789xyz1234567890abc/view">
+        <a href="https://drive.google.com.evil.example/file/d/abc123456789xyz1234567890abc/view">
+        <a download href="#fake"><a download href=""><a href="https://user@example.org/b.zip">"##;
+    assert_eq!(
+        page_files(&base, page),
+        vec![
+            "https://example.org/assets/tool.MSI?key=abc!",
+            "https://drive.google.com/file/d/abc123456789xyz1234567890abc/view"
+        ]
+    );
+    assert!(page_files(&base, "<base href='https://other.org/'><a href='a.zip'>").is_empty());
 }
 
 #[test]

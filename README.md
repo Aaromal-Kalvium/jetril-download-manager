@@ -10,6 +10,12 @@ Jetril is an independent fork of [Mister Download Manager](https://github.com/an
 
 Preview 14 is a test build without a publicly trusted Windows signature. Read the [open dependency findings](VULNERABILITIES.md) and verify SHA256SUMS.txt before use. Setup installs for the current user. For portable use, extract the entire ZIP to a writable folder and keep data beside Jetril.exe. Keep a backup of existing profiles before upgrading. Previous batch reviews can be imported. Older versions cannot read reviews saved in this preview.
 
+## Review a batch
+
+Paste one URL per line in Add download. If the clipboard includes surrounding text, use **Extract links from text** to replace it with the detected URLs. For public HTTPS listings, **Collect from pages** scans up to 20 addresses and keeps unexpanded links for review. Editing the input cancels collection. The combined limit is 2,000 links and four million URL bytes.
+
+Choose **Review and choose folder**. With link checks enabled, only selected ready files can start. **Retry unresolved** checks problem links again and leaves successful checks alone. A browser challenge may need manual verification or a fresh direct link. A successful check cannot guarantee that a URL will still work later.
+
 ## Browser extension
 
 [Link Grabber 1.1](extension/jetril-grabber/README.md) adds **Send to Jetril** with the Preview 15 installer. Portable builds and [Link Grabber 1.0.1 for Preview 14](https://github.com/Aaromal-Kalvium/jetril-download-manager/releases/tag/link-grabber-v1.0.1) support clipboard import with **Ctrl+V**.

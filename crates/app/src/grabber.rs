@@ -148,6 +148,14 @@ pub struct Link {
 }
 
 impl Link {
+    // Start, Add to queue and review recovery must always agree on the same set.
+    fn will_queue(&self, checks: bool, hide_pages: bool) -> bool {
+        self.on
+            && !(hide_pages && web_page(&self.name))
+            && !blocked(self)
+            && (!checks || self.state == LinkState::Online)
+    }
+
     fn resume_check(&mut self, focused: bool) -> bool {
         match (self.browser_return, focused) {
             (Some(_), false) => self.browser_return = Some(true),
@@ -230,8 +238,12 @@ pub fn batch_name(prefix: &str, name: &str, host: &str) -> String {
 }
 
 impl Grabber {
-    fn recheck_blocked(&mut self) {
-        for l in self.links.iter_mut().filter(|l| !l.known && blocked(l)) {
+    fn recheck_unresolved(&mut self) {
+        for l in self
+            .links
+            .iter_mut()
+            .filter(|l| !l.known && unsuccessful(l))
+        {
             l.state = LinkState::Unchecked;
             l.browser_return = None;
         }
@@ -623,11 +635,14 @@ impl Grabber {
     /// a link here already is not added again.
     pub fn add(&mut self, found: Vec<Imported>, source: String, known: impl Fn(&Url) -> bool) {
         let fresh = self.links.is_empty() && self.packages.is_empty();
+        let mut seen: std::collections::HashSet<_> =
+            self.links.iter().map(|l| address_key(&l.url)).collect();
+        let mut changed = std::collections::BTreeSet::new();
         for d in found {
             let Ok(url) = Url::parse(&d.url) else {
                 continue;
             };
-            if self.links.iter().any(|l| same_address(&l.url, &url)) {
+            if !seen.insert(address_key(&url)) {
                 continue;
             }
             let name = mdm_engine::naming::sanitize(&mdm_engine::naming::file_name(None, &url));
@@ -650,6 +665,9 @@ impl Grabber {
                 check: None,
                 browser_return: None,
             });
+            changed.insert(pkg);
+        }
+        for pkg in changed {
             self.settle(pkg);
         }
         if fresh
@@ -826,7 +844,7 @@ impl Grabber {
 
     /// Answers that came: the server's name and size, or why the link is no good.
     fn take_answers(&mut self) {
-        let mut moved = Vec::new();
+        let mut moved = std::collections::BTreeSet::new();
         for l in &mut self.links {
             let Some(slot) = &l.check else { continue };
             let Some(answer) = slot.lock().unwrap().take() else {
@@ -840,7 +858,7 @@ impl Grabber {
                     let named = mdm_engine::naming::sanitize(&info.file_name);
                     if !named.is_empty() && named != l.name {
                         l.name = named;
-                        moved.push(l.pkg);
+                        moved.insert(l.pkg);
                     }
                 }
                 Err(state) => {
@@ -884,12 +902,8 @@ impl Grabber {
     }
 
     pub fn keep_unresolved(&mut self) -> bool {
-        self.links.retain(|l| {
-            !l.on
-                || (self.hide_pages && web_page(&l.name))
-                || blocked(l)
-                || (self.check_enabled && pending(l))
-        });
+        self.links
+            .retain(|l| !l.will_queue(self.check_enabled, self.hide_pages));
         self.rows = Default::default();
         if let Some(l) = self.links.first() {
             self.current = l.pkg;
@@ -905,13 +919,7 @@ impl Grabber {
                 let links: Vec<(Imported, String, Option<u64>)> = self
                     .links
                     .iter()
-                    .filter(|l| {
-                        l.pkg == k
-                            && l.on
-                            && self.shows(l)
-                            && !blocked(l)
-                            && !(self.check_enabled && pending(l))
-                    })
+                    .filter(|l| l.pkg == k && l.will_queue(self.check_enabled, self.hide_pages))
                     .map(|l| (l.found.clone(), l.name.clone(), l.size))
                     .collect();
                 (!links.is_empty()).then(|| Picked {
@@ -1107,8 +1115,8 @@ impl Grabber {
                     };
                 }
                 ui.small(&self.rule_note);
-                if self.check_enabled && ui.button("Recheck blocked or expired links").clicked() {
-                    self.recheck_blocked();
+                if self.check_enabled && ui.button("Retry unresolved links").clicked() {
+                    self.recheck_unresolved();
                     ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
                 }
                 if ui.button("Select only matches").clicked() {
@@ -1233,6 +1241,47 @@ impl Grabber {
             });
             self.parts_open = opened;
             24.0
+        };
+        let shift = if self.check_enabled {
+            let mut counts = [0usize; 6];
+            for l in self.links.iter().filter(|l| !l.known) {
+                let i = if pending(l) {
+                    1
+                } else {
+                    match l.state {
+                        LinkState::Online => 0,
+                        LinkState::Offline(_) => 2,
+                        LinkState::Expired => 3,
+                        LinkState::Verify | LinkState::NeedsLogin | LinkState::Page => 4,
+                        _ => 5,
+                    }
+                };
+                counts[i] += 1;
+            }
+            let [ready, waiting, offline, expired, browser, attention] = counts;
+            let y = 30.0 + shift;
+            let summary = format!(
+                "Ready {ready} · Pending {waiting} · Offline {offline} · Expired {expired} · Browser {browser} · Retry {attention}"
+            );
+            ui.put(
+                Rect::from_min_size(o + vec2(11.0, y), vec2(488.0, 22.0)),
+                egui::Label::new(summary.as_str()).truncate(),
+            )
+            .on_hover_text(summary);
+            if offline + expired + browser + attention > 0
+                && ui
+                    .put(
+                        Rect::from_min_size(o + vec2(501.0, y), vec2(128.0, 22.0)),
+                        egui::Button::new("Retry unresolved"),
+                    )
+                    .clicked()
+            {
+                self.recheck_unresolved();
+                ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
+            }
+            shift + 24.0
+        } else {
+            shift
         };
         self.list(
             ui,
@@ -1373,14 +1422,14 @@ impl Grabber {
             ui.put(
                 at(12.0, 23.0, 610.0),
                 egui::Label::new(
-                    "Links still being checked stay here when you start the selected files.",
+                    "Only ready files start when checks are on. Unresolved files stay in this review.",
                 ),
             );
         }
         let any = self
             .links
             .iter()
-            .any(|l| l.on && self.shows(l) && !blocked(l) && !(self.check_enabled && pending(l)));
+            .any(|l| l.will_queue(self.check_enabled, self.hide_pages));
         let kind = |default: bool| match (any, default) {
             (false, _) => ButtonKind::Disabled,
             (true, true) => ButtonKind::Default,
@@ -1846,13 +1895,10 @@ impl Grabber {
 
 /// Two addresses for one file: the same but for case in the host, a default port or a
 /// `#fragment`.
-fn same_address(a: &Url, b: &Url) -> bool {
-    let norm = |u: &Url| {
-        let mut u = u.clone();
-        u.set_fragment(None);
-        u
-    };
-    norm(a) == norm(b)
+fn address_key(url: &Url) -> Url {
+    let mut key = url.clone();
+    key.set_fragment(None);
+    key
 }
 
 /// What looking a link up found, as its row says it.
@@ -1908,6 +1954,14 @@ fn blocked(l: &Link) -> bool {
         LinkState::Verify | LinkState::Page | LinkState::NeedsLogin | LinkState::Expired
     )
 }
+fn unsuccessful(l: &Link) -> bool {
+    blocked(l)
+        || matches!(
+            l.state,
+            LinkState::Offline(_) | LinkState::Busy | LinkState::Failed(_)
+        )
+}
+
 fn pending(l: &Link) -> bool {
     !l.known && matches!(l.state, LinkState::Unchecked | LinkState::Checking)
 }
@@ -1960,7 +2014,7 @@ mod tests {
         g.links[1].state = LinkState::Verify;
         g.links[1].known = true;
         g.links[2].state = LinkState::Online;
-        g.recheck_blocked();
+        g.recheck_unresolved();
         assert!(!g.links[0].on && matches!(g.links[0].state, LinkState::Unchecked));
         assert!(g.links[1].known && matches!(g.links[1].state, LinkState::Verify));
         assert!(matches!(g.links[2].state, LinkState::Online));
@@ -2168,10 +2222,13 @@ mod tests {
                     }
                 }
                 let path = first.split_whitespace().nth(1).unwrap();
-                let status = if path == "/verify" {
-                    "403 Forbidden\r\ncf-mitigated: challenge"
-                } else {
-                    "200 OK"
+                let status = match path {
+                    "/verify" => "403 Forbidden\r\ncf-mitigated: challenge",
+                    "/busy" => "429 Too Many Requests",
+                    "/offline" => "404 Not Found",
+                    "/gone" => "410 Gone",
+                    "/denied" => "403 Forbidden",
+                    _ => "200 OK",
                 };
                 let _ = write!(
                     socket,
@@ -2188,14 +2245,16 @@ mod tests {
         let mut g = Grabber::new(dir.path().to_owned(), vec![], true, false);
         g.check_enabled = true;
         g.add(
-            ["a.zip", "verify", "b.zip"]
-                .iter()
-                .map(|name| link(&format!("http://{addr}/{name}"), None))
-                .collect(),
+            [
+                "a.zip", "verify", "b.zip", "busy", "offline", "gone", "denied",
+            ]
+            .iter()
+            .map(|name| link(&format!("http://{addr}/{name}"), None))
+            .collect(),
             String::new(),
             |_| false,
         );
-        for i in 0..3 {
+        for i in 0..g.links.len() {
             let result = rt
                 .block_on(mdm_engine::probe(
                     g.links[i].url.clone(),
@@ -2207,6 +2266,14 @@ mod tests {
         }
         g.take_answers();
         assert_eq!(g.links[1].state, LinkState::Verify);
+        assert_eq!(g.links[3].state, LinkState::Busy);
+        assert_eq!(g.links[4].state, LinkState::Offline(404));
+        assert_eq!(g.links[5].state, LinkState::Expired);
+        assert_eq!(g.links[6].state, LinkState::NeedsLogin);
+        // Even selecting all must not enqueue an unsuccessful check.
+        for l in &mut g.links {
+            l.on = true;
+        }
         let picked = g.picked();
         assert_eq!(picked.iter().map(|p| p.links.len()).sum::<usize>(), 2);
         for (item, name, _) in picked.into_iter().flat_map(|p| p.links) {
@@ -2222,7 +2289,9 @@ mod tests {
             assert_eq!(std::fs::read(path).unwrap(), url.path().as_bytes());
         }
         assert!(g.keep_unresolved());
-        assert_eq!(g.links.len(), 1);
+        assert_eq!(g.links.len(), 5);
+        g.recheck_unresolved();
+        assert!(g.links.iter().all(pending));
         drop(std::net::TcpStream::connect(addr).unwrap());
         server.join().unwrap();
     }

@@ -479,6 +479,7 @@ impl Error {
         matches!(
             self,
             Error::FileChanged
+                | Error::BadRange(_)
                 | Error::NoRanges
                 | Error::BadState(_)
                 | Error::Io(_)
@@ -2305,8 +2306,8 @@ async fn refresh_final_url(
     if resp.status() != StatusCode::PARTIAL_CONTENT {
         return None;
     }
-    let (_, _, total) = parse_content_range(resp.headers()).ok()?;
-    (total == Some(size)).then(|| (resp.url().clone(), headers))
+    let range = parse_content_range(resp.headers()).ok()?;
+    (range == (0, 0, Some(size))).then(|| (resp.url().clone(), headers))
 }
 
 /// Check the finished part file against `hash` (at most two files at once: it reads them
@@ -3327,6 +3328,30 @@ async fn request(
     }
     match resp.status() {
         StatusCode::PARTIAL_CONTENT => {
+            let (start, last, total) = parse_content_range(resp.headers())?;
+            if start != from || last != to - 1 || total.is_some_and(|t| t != ctx.size) {
+                return Err(Error::BadRange(format!(
+                    "asked {from}-{}/{}, got {start}-{last}/{total:?}",
+                    to - 1,
+                    ctx.size
+                )));
+            }
+            // A 206 may omit the validator, but must not contradict the one sent.
+            if let Some(sent) = &if_range {
+                let key = if sent.as_bytes().first() == Some(&b'"') {
+                    header::ETAG
+                } else {
+                    header::LAST_MODIFIED
+                };
+                if resp
+                    .headers()
+                    .get_all(key)
+                    .iter()
+                    .any(|value| value != sent)
+                {
+                    return Err(Error::FileChanged);
+                }
+            }
             ctx.learn_ranges(true);
             ctx.range_answered.notify_one();
         }
@@ -3351,13 +3376,6 @@ async fn request(
             return Err(Error::Throttled(s, retry_after(resp.headers())));
         }
         s => return Err(Error::Status(s)),
-    }
-    let (start, _, total) = parse_content_range(resp.headers())?;
-    if start != from || total.is_some_and(|t| t != ctx.size) {
-        return Err(Error::BadRange(format!(
-            "asked {from}-{}, got {start}..",
-            to - 1
-        )));
     }
     Ok(Body::Http(resp))
 }
@@ -3764,15 +3782,39 @@ fn parse_content_range(h: &HeaderMap) -> Result<(u64, u64, Option<u64>), Error> 
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
     let bad = || Error::BadRange(raw.to_owned());
-    let rest = raw.strip_prefix("bytes ").ok_or_else(bad)?;
+    if h.get_all(header::CONTENT_RANGE).iter().count() != 1 {
+        return Err(bad());
+    }
+    let (unit, rest) = raw.split_once(' ').ok_or_else(bad)?;
+    if !unit.eq_ignore_ascii_case("bytes") {
+        return Err(bad());
+    }
+    let number = |v: &str| {
+        let v = v.trim();
+        if !v.bytes().all(|c| c.is_ascii_digit()) {
+            return Err(bad());
+        }
+        v.parse::<u64>().map_err(|_| bad())
+    };
     let (range, total) = rest.split_once('/').ok_or_else(bad)?;
     let (a, b) = range.split_once('-').ok_or_else(bad)?;
-    let a = a.trim().parse().map_err(|_| bad())?;
-    let b = b.trim().parse().map_err(|_| bad())?;
+    let (a, b) = (number(a)?, number(b)?);
     let total = match total.trim() {
         "*" => None,
-        t => Some(t.parse().map_err(|_| bad())?),
+        t => Some(number(t)?),
     };
+    let len = b
+        .checked_sub(a)
+        .and_then(|n| n.checked_add(1))
+        .ok_or_else(bad)?;
+    if total.is_some_and(|size| b >= size) {
+        return Err(bad());
+    }
+    for value in h.get_all(header::CONTENT_LENGTH) {
+        if number(value.to_str().map_err(|_| bad())?)? != len {
+            return Err(bad());
+        }
+    }
     Ok((a, b, total))
 }
 
@@ -4057,6 +4099,23 @@ mod tests {
             HeaderValue::from_static("bytes 5-9/*"),
         );
         assert_eq!(parse_content_range(&h).unwrap(), (5, 9, None));
+        h.insert(header::CONTENT_LENGTH, HeaderValue::from_static("6"));
+        assert!(parse_content_range(&h).is_err());
+        h.remove(header::CONTENT_LENGTH);
+        h.append(
+            header::CONTENT_RANGE,
+            HeaderValue::from_static("bytes 5-9/*"),
+        );
+        assert!(parse_content_range(&h).is_err());
+        for invalid in [
+            "bytes 9-5/*",
+            "bytes 0-9/9",
+            "bytes 0-18446744073709551615/*",
+            "bytes +1-3/4",
+        ] {
+            h.insert(header::CONTENT_RANGE, HeaderValue::from_static(invalid));
+            assert!(parse_content_range(&h).is_err());
+        }
         h.insert(
             header::CONTENT_RANGE,
             HeaderValue::from_static("items 0-1/2"),

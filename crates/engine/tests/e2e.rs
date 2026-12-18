@@ -1994,3 +1994,67 @@ async fn bonded_repeated_loss_and_return() {
     .await
     .expect("a disconnected route did not return");
 }
+
+#[tokio::test]
+async fn rejects_inconsistent_bonded_ranges() {
+    for fault in ["wrong-end", "changed-etag"] {
+        let lab = server(&format!("rate=2M&range_fault={fault}")).await;
+        let mut opts = lab_options(&[1, 2], 4 << 20);
+        opts.checksum = None;
+        let dir = tempfile::tempdir().unwrap();
+        let result = Download::start(
+            Request {
+                url: lab.url("/gen/4M/invalid.bin?seed=23").parse().unwrap(),
+                headers: Default::default(),
+                dest: Destination::Dir(dir.path().to_owned()),
+            },
+            opts,
+        )
+        .wait()
+        .await;
+        assert!(
+            matches!(
+                result,
+                Err(mdm_engine::Error::BadRange(_) | mdm_engine::Error::FileChanged)
+            ),
+            "accepted invalid response: {fault}"
+        );
+        assert!(!dir.path().join("invalid.bin").exists());
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires an adapter and a curl reference file, about 11 MiB"]
+async fn compare_bound_https_with_curl() {
+    let name = std::env::var("JETRIL_TEST_ADAPTER").unwrap();
+    let reference = std::fs::read(std::env::var_os("JETRIL_CURL_REFERENCE").unwrap()).unwrap();
+    assert_eq!(reference.len(), 11030264);
+    let route = mdm_engine::net::route_for(&name, &mdm_engine::net::adapters());
+    assert!(matches!(route, mdm_engine::Route::Bound(_)));
+    let expected = mdm_engine::verify::Hash::parse(
+        "c87f000e3dae1a572e98e81daeb622f8bc6f22664093fc9c70989b5f0018d49b",
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let out = Download::start(
+        Request {
+            url: "https://www.python.org/ftp/python/3.12.0/python-3.12.0-embed-amd64.zip"
+                .parse()
+                .unwrap(),
+            headers: Default::default(),
+            dest: Destination::Dir(dir.path().to_owned()),
+        },
+        Options {
+            route,
+            proxy: mdm_engine::Proxy::None,
+            checksum: Some(expected),
+            max_retries: 1,
+            ..fast_opts()
+        },
+    )
+    .wait()
+    .await
+    .unwrap();
+    assert_eq!(out.size, 11030264);
+    assert!(std::fs::read(out.path).unwrap() == reference);
+}

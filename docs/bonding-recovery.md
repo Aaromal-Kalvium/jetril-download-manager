@@ -27,6 +27,31 @@ cargo test --locked --release -p mdm-engine --test e2e -- bonded_repeated_loss_a
 cargo test --locked --release -p mdm-app --bin misterdownloadmanager -- graph_clocks_restart live_limits_restart
 ~~~
 
+## Range integrity
+
+The lab test sends a wrong final byte in Content-Range and, separately, a changed ETag in a partial response. Neither response should produce a finished file, even with no checksum supplied. The range comparison follows [aria2's segment checks](https://github.com/aria2/aria2/blob/master/src/HttpRequest.cc#L114-L124). See also [RFC 9110 on combining ranges](https://www.rfc-editor.org/rfc/rfc9110.html#section-15.3.7.3). A server that silently changes content without changing its validators can still defeat header checks. Supply a trusted checksum when available.
+
+~~~powershell
+cargo test --locked --release -p mdm-engine --test e2e -- rejects_inconsistent_bonded_ranges
+~~~
+
+The optional live test downloads the same 11,030,264-byte [Python Windows embedded archive](https://www.python.org/downloads/release/python-3120/) twice, once with curl and once with Jetril. It compares every byte and checks the SHA-256 pinned from the reference download. It never runs the archive. Change the adapter name as needed. This checks one adapter only.
+
+~~~powershell
+$env:JETRIL_TEST_ADAPTER = 'Wi-Fi'
+$ip = (Get-NetIPAddress -InterfaceAlias $env:JETRIL_TEST_ADAPTER -AddressFamily IPv4 -AddressState Preferred | Select-Object -First 1).IPAddress
+if (!$ip) { throw 'No preferred IPv4 address' }
+$env:JETRIL_CURL_REFERENCE = (New-TemporaryFile).FullName
+try {
+    curl.exe --interface $ip --noproxy '*' --fail --max-time 90 --max-filesize 11030264 -o $env:JETRIL_CURL_REFERENCE https://www.python.org/ftp/python/3.12.0/python-3.12.0-embed-amd64.zip
+    if ($LASTEXITCODE) { throw 'Reference download failed' }
+    cargo test --locked --release -p mdm-engine --test e2e -- --ignored --exact compare_bound_https_with_curl
+    if ($LASTEXITCODE) { throw 'Comparison failed' }
+} finally {
+    Remove-Item -LiteralPath $env:JETRIL_CURL_REFERENCE
+}
+~~~
+
 ## Physical verification still needed
 
 Repeat with Wi-Fi and two separately routed connections, a trusted range-capable file, a known digest and an agreed data allowance. Compare each connection alone against the combined transfer. Record overlapping activity, payload bytes by route, wall time and the final digest. Disconnect and restore a contributing adapter twice. Verify that a manual pause remains paused. Avoid storing private URLs or network addresses in reports.

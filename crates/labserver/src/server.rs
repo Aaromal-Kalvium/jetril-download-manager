@@ -1202,12 +1202,22 @@ pub(crate) async fn serve(
         builder = builder.header(header::ACCEPT_RANGES, "bytes");
     }
     if let Some(etag) = &etag {
-        builder = builder.header(header::ETAG, etag);
+        if status == StatusCode::PARTIAL_CONTENT && f.range_fault.as_deref() == Some("changed-etag")
+        {
+            builder = builder.header(header::ETAG, r#""other-version""#);
+        } else {
+            builder = builder.header(header::ETAG, etag);
+        }
     }
     if status == StatusCode::PARTIAL_CONTENT {
+        let last = if f.range_fault.as_deref() == Some("wrong-end") {
+            end.saturating_sub(2)
+        } else {
+            end - 1
+        };
         builder = builder.header(
             header::CONTENT_RANGE,
-            format!("bytes {start}-{}/{size}", end - 1),
+            format!("bytes {start}-{last}/{size}"),
         );
     }
     if let Some(cd) = content_disposition(&q, name) {

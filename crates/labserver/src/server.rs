@@ -204,6 +204,8 @@ pub(crate) struct Shared {
     used_once: Mutex<HashSet<String>>,
     /// Requests each signed link with `uses` has served (path and query).
     link_uses: Mutex<HashMap<String, u64>>,
+    // All connections from one simulated network share a single rate limit.
+    peer_rates: Mutex<HashMap<IpAddr, (u64, Instant)>>,
     conn_reqs: Mutex<HashMap<SocketAddr, u64>>,
     /// Each client's `max_conns` slots in use.
     active: Mutex<HashMap<IpAddr, Vec<Arc<SlotUse>>>>,
@@ -323,6 +325,7 @@ impl LabServer {
             seq: AtomicU64::new(0),
             used_once: Mutex::default(),
             link_uses: Mutex::default(),
+            peer_rates: Mutex::default(),
             conn_reqs: Mutex::default(),
             active: Mutex::default(),
             log: Mutex::default(),
@@ -489,6 +492,15 @@ impl LabServer {
         SlotHold {
             _slot: ActiveSlot::take(&self.shared, ip),
         }
+    }
+
+    /// Limit one client address across concurrent requests. Zero cuts active streams.
+    pub fn set_peer_rate(&self, peer: IpAddr, bytes_per_second: u64) {
+        self.shared
+            .peer_rates
+            .lock()
+            .unwrap()
+            .insert(peer, (bytes_per_second, Instant::now()));
     }
 
     /// The server-wide faults (`--faults`, [`Config::faults`]).
@@ -1409,6 +1421,27 @@ impl Transfer {
             }
             if let Some(d) = t.drop_at {
                 n = n.min(d - t.sent);
+            }
+            let due = {
+                let mut limits = t.shared.peer_rates.lock().unwrap();
+                limits
+                    .get_mut(&t.entry.as_ref().unwrap().peer.ip())
+                    .map(|(rate, next)| {
+                        if *rate == 0 {
+                            return None;
+                        }
+                        *next = (*next).max(Instant::now())
+                            + Duration::from_secs_f64(n as f64 / *rate as f64);
+                        Some(*next)
+                    })
+            };
+            match due {
+                Some(Some(deadline)) => tokio::time::sleep_until(deadline.into()).await,
+                Some(None) => {
+                    t.dropped = true;
+                    return Some((Err(io::Error::other("simulated route loss")), t));
+                }
+                None => {}
             }
             let mut buf = vec![0u8; n as usize];
             content::fill(t.seed, t.pos, &mut buf);

@@ -2672,6 +2672,13 @@ impl App {
                     })
                     .collect(),
             );
+            self.dashboard.bindings.insert(
+                id,
+                std::iter::once(&opts.route)
+                    .chain(opts.extra_routes.iter())
+                    .cloned()
+                    .collect(),
+            );
             self.dashboard.bytes.insert(id, (names, bytes.clone()));
         }
         // Download File Info's open answer for it, if it has one (#28); used once.

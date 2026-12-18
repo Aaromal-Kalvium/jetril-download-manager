@@ -448,6 +448,7 @@ pub(super) struct Dashboard {
     pub(super) reservations: std::collections::HashMap<String, Arc<AtomicU64>>,
     retired: std::collections::HashMap<String, u64>,
     pub(super) rebinding: std::collections::BTreeSet<u64>,
+    pub(super) bindings: std::collections::HashMap<u64, Vec<mdm_engine::Route>>,
     route_check: Option<std::time::Instant>,
     notice: String,
     marked: std::collections::BTreeSet<u64>,
@@ -497,6 +498,10 @@ impl Dashboard {
 
     pub(super) fn retire_counts(&mut self, id: u64) {
         self.active_caps.remove(&id);
+        self.bindings.remove(&id);
+        if self.sample.as_ref().is_some_and(|s| s.0 == id) {
+            self.sample = None;
+        }
         if let Some((names, counts)) = self.bytes.remove(&id) {
             for (name, n) in names.into_iter().zip(counts.iter()) {
                 *self.retired.entry(name).or_default() += n.load(Ordering::Relaxed);
@@ -703,8 +708,23 @@ impl App {
                 }
             }
             let resume = i.resumable == Some(true);
+            // DHCP renewals and USB re-enumeration can leave the display name unchanged.
+            let rebound = changed
+                && self.dashboard.bindings.get(&i.id).is_some_and(|routes| {
+                    routes.iter().any(|route| {
+                        route.label().is_some_and(|name| {
+                            active.contains(name)
+                                && desired.contains(name)
+                                && mdm_engine::net::route_for(name, &self.dashboard.available)
+                                    != *route
+                        })
+                    })
+                });
             if limit.is_some()
-                || (changed && self.settings.auto_rebind && resume && active != desired)
+                || (changed
+                    && self.settings.auto_rebind
+                    && resume
+                    && (active != desired || rebound))
             {
                 changes.push((i.id, resume, limit.cloned()));
             }
@@ -1449,22 +1469,40 @@ pub struct FileGraph {
     #[serde(skip)]
     active: bool,
     #[serde(skip)]
+    baseline: Option<std::time::Instant>,
+    #[serde(skip)]
     previous: std::collections::HashMap<String, u64>,
     names: Vec<String>,
 }
 
 impl FileGraph {
     fn record(&mut self, item: &model::Item, routes: Option<&Counts>) {
-        let now = chrono::Utc::now()
-            .timestamp_millis()
-            .max(self.samples.back().map_or(0, |s| s.0));
+        self.record_at(
+            std::time::Instant::now(),
+            chrono::Utc::now().timestamp_millis(),
+            item.live.is_some(),
+            item.rate().abs(),
+            routes,
+        );
+    }
+
+    fn record_at(
+        &mut self,
+        tick: std::time::Instant,
+        wall_ms: i64,
+        live: bool,
+        fallback: f64,
+        routes: Option<&Counts>,
+    ) {
+        // Wall time is for the graph axis only. A restored or resumed run gets its own clock.
+        let now = wall_ms.max(self.samples.back().map_or(0, |s| s.0));
         let dt = self
-            .samples
-            .back()
-            .map_or(1., |s| ((now - s.0) as f64 / 1000.).max(0.001));
-        if dt < 0.75 && self.active && item.live.is_some() {
+            .baseline
+            .map_or(1., |t| tick.saturating_duration_since(t).as_secs_f64());
+        if live && dt < 0.75 {
             return;
         }
+        self.baseline = live.then_some(tick);
         let mut rates = Speeds::new();
         let mut next = std::collections::HashMap::new();
         if let Some((names, counts)) = routes {
@@ -1478,7 +1516,7 @@ impl FileGraph {
                 next.insert(name.clone(), bytes);
                 rates.insert(
                     name.clone(),
-                    if item.live.is_some() {
+                    if live {
                         delta as f64 / dt / 1048576.
                     } else {
                         0.
@@ -1486,16 +1524,16 @@ impl FileGraph {
                 );
             }
         }
-        let total = if item.live.is_none() {
+        let total = if !live {
             0.
         } else if rates.is_empty() {
-            item.rate().abs() / 1048576.
+            fallback / 1048576.
         } else {
             rates.values().sum()
         };
         self.previous = next;
         self.samples.push_back((now, total, rates));
-        self.active = item.live.is_some();
+        self.active = live;
         if self.samples.len() > 2048 {
             // Preserve endpoints and keep samples spread across the whole run.
             if let Some(index) = (1..self.samples.len() - 1)
@@ -1506,6 +1544,7 @@ impl FileGraph {
         }
     }
     pub(super) fn reset_counters(&mut self) {
+        self.baseline = Some(std::time::Instant::now());
         self.previous.clear();
         self.active = false;
     }
@@ -1929,7 +1968,7 @@ impl super::App {
 #[cfg(test)]
 impl super::App {
     pub(super) fn exercise_reconnect(&mut self, ctx: &egui::Context) {
-        for _ in 0..2 {
+        for cycle in 0..2 {
             self.poll(ctx);
             assert_eq!(self.items[0].resumable, Some(true));
             self.settings.combine_networks = true;
@@ -1955,8 +1994,26 @@ impl super::App {
                 !self.dashboard.rebinding.contains(&1),
                 "reserved range cancelled"
             );
+            if cycle == 0 {
+                self.reconcile_routes(Default::default(), true);
+            } else {
+                // Adapter names are unchanged but the old address is no longer routable.
+                self.dashboard.available.push(mdm_engine::net::Adapter {
+                    name: "Wi-Fi".into(),
+                    index: 7,
+                    v4: vec![[192, 0, 2, 1].into()],
+                    v6: vec![],
+                    local_only: vec![],
+                });
+                let old = mdm_engine::net::route_for("Wi-Fi", &self.dashboard.available);
+                self.dashboard.bindings.insert(1, vec![old]);
+                self.reconcile_routes(["Wi-Fi".to_string()].into(), true);
+                assert!(!self.dashboard.rebinding.contains(&1));
+                self.dashboard.available[0].v4[0] = [192, 0, 2, 2].into();
+                self.reconcile_routes(["Wi-Fi".to_string()].into(), true);
+                assert!(self.dashboard.rebinding.contains(&1));
+            }
             self.settings.adapter_budget_mib.remove("USB");
-            self.reconcile_routes(Default::default(), true);
             let start = std::time::Instant::now();
             while self.items[0].live.is_some() {
                 self.poll(ctx);
@@ -1976,4 +2033,59 @@ impl super::App {
             }
         }
     }
+}
+
+#[test]
+fn graph_clocks_restart_without_losing_totals() {
+    use std::time::{Duration, Instant};
+    let start = Instant::now();
+    let mut history = FileGraph::default();
+    let routes: Counts = (
+        vec!["USB".to_string()],
+        vec![AtomicU64::new(2 << 20)].into(),
+    );
+    history.baseline = Some(start);
+    history.record_at(
+        start + Duration::from_secs(1),
+        1000,
+        false,
+        0.,
+        Some(&routes),
+    );
+    for restored in [false, true] {
+        if restored {
+            history = serde_json::from_str(&serde_json::to_string(&history).unwrap()).unwrap();
+        }
+        history.reset_counters();
+        let resume = history.baseline.unwrap();
+        let wall = if restored { 120_000 } else { 60_000 };
+        routes.1[0].store(1 << 20, Ordering::Relaxed);
+        history.record_at(
+            resume + Duration::from_secs(1),
+            wall + 1000,
+            true,
+            0.,
+            Some(&routes),
+        );
+        assert_eq!(history.samples.back().unwrap().2["USB"], 1.);
+        routes.1[0].store(3 << 20, Ordering::Relaxed);
+        history.record_at(
+            resume + Duration::from_secs(2),
+            wall + 2000,
+            true,
+            0.,
+            Some(&routes),
+        );
+        assert_eq!(history.samples.back().unwrap().1, 2.);
+        history.record_at(
+            resume + Duration::from_secs(3),
+            wall + 3000,
+            false,
+            0.,
+            Some(&routes),
+        );
+        assert_eq!(history.samples.back().unwrap().1, 0.);
+    }
+    assert_eq!(history.samples.len(), 7);
+    assert_eq!(history.totals["USB"], 8 << 20);
 }

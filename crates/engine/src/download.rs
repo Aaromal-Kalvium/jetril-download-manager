@@ -1223,16 +1223,27 @@ struct Shared {
 struct StalledLanes(std::collections::HashMap<usize, std::time::Instant>);
 
 impl StalledLanes {
-    fn choose(&self, preferred: usize, now: std::time::Instant) -> usize {
-        if self.0.get(&preferred).is_some_and(|until| now < *until) {
-            0
-        } else {
-            preferred
+    fn choose(&mut self, preferred: usize, count: usize, now: std::time::Instant) -> Option<usize> {
+        // A recovered network needs a fresh request even if its original worker retired.
+        if let Some(lane) = self
+            .0
+            .iter()
+            .find_map(|(&lane, &until)| (lane < count && now >= until).then_some(lane))
+        {
+            self.0.remove(&lane);
+            return Some(lane);
         }
+        self.available(preferred, count, now)
+    }
+
+    fn available(&self, preferred: usize, count: usize, now: std::time::Instant) -> Option<usize> {
+        (0..count)
+            .map(|offset| (preferred + offset) % count)
+            .find(|lane| self.0.get(lane).is_none_or(|until| now >= *until))
     }
 
     fn pause(&mut self, lane: usize, now: std::time::Instant) {
-        self.0.insert(lane, now + Duration::from_secs(15));
+        self.0.insert(lane, now + Duration::from_secs(3));
     }
 }
 
@@ -1241,9 +1252,26 @@ fn stalled_lane_becomes_eligible_again() {
     let now = std::time::Instant::now();
     let mut lanes = StalledLanes::default();
     lanes.pause(2, now);
-    assert_eq!(lanes.choose(2, now), 0);
-    assert_eq!(lanes.choose(1, now), 1);
-    assert_eq!(lanes.choose(2, now + Duration::from_secs(15)), 2);
+    assert_eq!(lanes.choose(2, 3, now), Some(0));
+    assert_eq!(lanes.choose(1, 3, now + Duration::from_secs(3)), Some(2));
+    lanes.pause(2, now);
+    lanes.pause(0, now);
+    assert_eq!(lanes.choose(0, 3, now), Some(1));
+    lanes.pause(1, now);
+    assert_eq!(lanes.choose(0, 3, now), None);
+}
+
+// Bound follow-up requests to about two seconds of work on this worker. The
+// planner still owns each interval and redistributes the unfinished tail.
+fn next_window(bytes: u64, elapsed: Duration) -> u64 {
+    ((bytes as f64 * 2. / elapsed.as_secs_f64().max(0.001)) as u64).clamp(1 << 20, 32 << 20)
+}
+
+#[test]
+fn adaptive_range_bounds() {
+    assert_eq!(next_window(4096, Duration::from_secs(2)), 1 << 20);
+    assert_eq!(next_window(4 << 20, Duration::from_secs(1)), 8 << 20);
+    assert_eq!(next_window(32 << 20, Duration::from_millis(1)), 32 << 20);
 }
 
 impl Shared {
@@ -2975,6 +3003,9 @@ async fn worker(ctx: Arc<Ctx>, id: WorkerId, mut first: Option<Body>) -> Result<
     let mut failures = 0u32;
     // Bytes this connection had received at its last failure: progress since resets the budget.
     let mut at_last_failure = 0u64;
+    let lanes = 1 + ctx.extra_clients.len();
+    let mut window = 4 << 20;
+    let mut previous_lane = None;
     loop {
         if ctx.cancel.is_cancelled() {
             return Err(Error::Cancelled);
@@ -3018,8 +3049,20 @@ async fn worker(ctx: Arc<Ctx>, id: WorkerId, mut first: Option<Body>) -> Result<
             .stalled
             .lock()
             .unwrap()
-            .choose(lane, std::time::Instant::now());
-        let mut to = a.to;
+            .choose(lane, lanes, std::time::Instant::now())
+            .unwrap_or(lane);
+        // A kept initial response is already bound to the primary socket.
+        if whole {
+            lane = 0;
+        }
+        if previous_lane != Some(lane) {
+            window = 4 << 20;
+        }
+        let mut to = if !whole && lanes > 1 {
+            a.to.min(a.from.saturating_add(window))
+        } else {
+            a.to
+        };
         let mut grant = None;
         if lane > 0
             && let Some(Some((spent, limit))) = ctx.opts.budgets.get(lane)
@@ -3040,6 +3083,8 @@ async fn worker(ctx: Arc<Ctx>, id: WorkerId, mut first: Option<Body>) -> Result<
                 lane = 0;
             }
         }
+        previous_lane = Some(lane);
+        let began = std::time::Instant::now();
         let result = match first.take() {
             Some(body) if a.from == 0 => Ok(body),
             Some(_) => Err(Error::BadRange(
@@ -3051,7 +3096,19 @@ async fn worker(ctx: Arc<Ctx>, id: WorkerId, mut first: Option<Body>) -> Result<
                 } else {
                     &ctx.client
                 };
-                request(&ctx, client, &target, a.from - overlap, to).await
+                let req = request(&ctx, client, &target, a.from - overlap, to);
+                if lanes > 1 {
+                    tokio::time::timeout(Duration::from_secs(3), req)
+                        .await
+                        .unwrap_or_else(|_| {
+                            Err(Error::Net {
+                                kind: NetKind::Timeout,
+                                cause: "range request timed out".into(),
+                            })
+                        })
+                } else {
+                    req.await
+                }
             }
         };
         let result = match result {
@@ -3071,6 +3128,7 @@ async fn worker(ctx: Arc<Ctx>, id: WorkerId, mut first: Option<Body>) -> Result<
             }
             Err(e) => Err(e),
         };
+        let grant_was_unlimited = grant.is_none();
         drop(grant);
         match result {
             Ok(Some(end)) => {
@@ -3078,7 +3136,13 @@ async fn worker(ctx: Arc<Ctx>, id: WorkerId, mut first: Option<Body>) -> Result<
                 after = Some(end);
             }
             Ok(None) => {
-                // Preempted (another connection took the segment over): ask again.
+                // A bounded range ended or another connection took over.
+                if lanes > 1 && !whole && to < a.to {
+                    failures = 0;
+                    if grant_was_unlimited {
+                        window = next_window(to - a.from, began.elapsed());
+                    }
+                }
                 ctx.shared.with_planner(|p| p.release(id));
             }
             Err(Error::NoRanges) => {
@@ -3098,20 +3162,40 @@ async fn worker(ctx: Arc<Ctx>, id: WorkerId, mut first: Option<Body>) -> Result<
                 if e.is_fatal() {
                     return Err(e);
                 }
-                if lane > 0 && matches!(&e, Error::Http(h) if h.is_timeout() || h.is_connect()) {
-                    ctx.shared
-                        .stalled
-                        .lock()
-                        .unwrap()
-                        .pause(lane, std::time::Instant::now());
-                    ctx.shared.event(format!(
-                        "{} unavailable. Reassigning range (15 s cooldown)",
-                        ctx.opts.extra_routes[lane - 1]
-                            .label()
-                            .unwrap_or("Secondary connection")
-                    ));
-                    // Reacquire through the planner to preserve overlap checks and budgets.
-                    continue;
+                if lanes > 1
+                    && (matches!(&e, Error::Http(h) if h.is_body() || h.is_decode() || h.is_timeout() || h.is_connect())
+                        || matches!(
+                            &e,
+                            Error::ShortBody
+                                | Error::Net {
+                                    kind: NetKind::Timeout | NetKind::Lost,
+                                    ..
+                                }
+                        ))
+                {
+                    let now = std::time::Instant::now();
+                    let other = {
+                        let mut cooldown = ctx.shared.stalled.lock().unwrap();
+                        cooldown.pause(lane, now);
+                        cooldown.available(lane, lanes, now)
+                    };
+                    if other.is_some() {
+                        let route = if lane == 0 {
+                            &ctx.opts.route
+                        } else {
+                            &ctx.opts.extra_routes[lane - 1]
+                        };
+                        ctx.shared.event(format!(
+                            "{} unavailable. Reassigning range (3 s cooldown)",
+                            route.label().unwrap_or("Connection")
+                        ));
+                        // The planner rechecks overlap and reserves budgets on the next assignment.
+                        // If all routes failed, use the normal bounded retry policy below.
+                        if failures == 0 {
+                            failures = 1;
+                            continue;
+                        }
+                    }
                 }
                 // Shed: reconnect at once for the rest of the segment (not a failure).
                 if matches!(e, Error::SlowConnection) {
@@ -3387,6 +3471,8 @@ async fn receive(
                 return Err(Error::Cancelled);
             }
             n = body.chunk() => n,
+            _ = tokio::time::sleep(Duration::from_secs(3)), if !ctx.extra_clients.is_empty() && ctx.ranges.load(Ordering::SeqCst)==RANGES_YES =>
+                Err(Error::Net { kind: NetKind::Timeout, cause: "range stream stalled".into() }),
         };
         let (ended, err) = match next {
             Ok(Some(mut chunk)) => {
@@ -3518,7 +3604,14 @@ async fn receive(
                 }
                 return Ok(Some(end));
             }
-            None if ended && err.is_none() && pos == to && lane > 0 => return Ok(None),
+            None if ended
+                && err.is_none()
+                && pos == to
+                && !whole
+                && !ctx.extra_clients.is_empty() =>
+            {
+                return Ok(None);
+            }
             None if ended => return Err(err.unwrap_or(Error::ShortBody)),
             None => {}
         }

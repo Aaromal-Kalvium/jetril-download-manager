@@ -836,6 +836,14 @@ async fn generated(
     RawQuery(query): RawQuery,
     headers: HeaderMap,
 ) -> Response {
+    if peer.ip().to_string() == "127.0.0.2"
+        && query
+            .as_deref()
+            .is_some_and(|q| q.ends_with("&busy-second=1"))
+    {
+        return (StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, "10")]).into_response();
+    }
+    let query = query.map(|q| q.trim_end_matches("&busy-second=1").to_owned());
     if peer.ip().to_string() == "127.0.0.3"
         && query
             .as_deref()

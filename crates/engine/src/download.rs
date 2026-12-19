@@ -8,6 +8,7 @@
 //! reused between segments, TLS sessions resumed) with at most `connections()` requests at a
 //! time, since each worker has one request in flight.
 
+mod adaptive;
 use std::collections::HashSet;
 use std::fs::File;
 use std::io;
@@ -1077,6 +1078,43 @@ impl Download {
         })
     }
 
+    /// Start from the desktop without blocking its frame on a sleeping disk.
+    pub fn start_or_resume(
+        req: Request,
+        state_file: PathBuf,
+        opts: Options,
+        kept: Option<KeptAnswer>,
+    ) -> Download {
+        Download::spawn(req.url.clone(), move |shared, cancel| {
+            let sh = shared.clone();
+            let body = async move {
+                let path = state_file.clone();
+                let saved = tokio::task::spawn_blocking(move || -> Result<_, Error> {
+                    if !path.try_exists()? {
+                        return Ok(None);
+                    }
+                    ResumeState::load(&path).map(Some).map_err(Error::BadState)
+                })
+                .await
+                .expect("resume reader panicked")?;
+                if cancel.is_cancelled() {
+                    return Err(Error::Cancelled);
+                }
+                if let Some(saved) = saved {
+                    if saved.url != req.url {
+                        return Err(Error::BadState("Resume data belongs to another URL".into()));
+                    }
+                    run_resume(saved, state_file, req.headers, opts, sh, cancel).await
+                } else if crate::ftp::is_ftp(&req.url) {
+                    run_fresh_ftp(req, opts, sh, cancel).await
+                } else {
+                    run_fresh(req, opts, sh, cancel, kept).await
+                }
+            };
+            run(body, shared)
+        })
+    }
+
     /// Continue a paused, cancelled or crashed download from its state file
     /// (`state::state_path(dest)`). `headers` are sent on every request (cookies etc. are not
     /// stored in the state file).
@@ -1107,6 +1145,7 @@ impl Download {
     {
         let cancel = CancellationToken::new();
         let shared = Arc::new(Shared {
+            adaptive: Mutex::default(),
             stalled: Mutex::default(),
             view: Mutex::new(Snapshot {
                 state: State::Probing,
@@ -1202,6 +1241,7 @@ pub async fn fetch(
 }
 
 struct Shared {
+    adaptive: Mutex<adaptive::Control>,
     stalled: Mutex<StalledLanes>,
     view: Mutex<Snapshot>,
     /// What the download's client learnt of its server (#140); the look's when it went on
@@ -2922,7 +2962,12 @@ async fn supervise(ctx: Arc<Ctx>, first: Option<Body>) -> Result<(), Error> {
     }
     // No more connections than the host is known to allow.
     let host = ctx.target().url.host_str().unwrap_or("").to_owned();
-    let learned = ctx.opts.host_limits.as_ref().and_then(|h| h.cap(&host));
+    let learned = ctx
+        .opts
+        .host_limits
+        .as_ref()
+        .filter(|_| ctx.extra_clients.is_empty())
+        .and_then(|h| h.cap(&host));
     let wanted = ctx.opts.connections();
     if let Some(cap) = learned.filter(|c| *c < wanted) {
         ctx.shared
@@ -2936,6 +2981,11 @@ async fn supervise(ctx: Arc<Ctx>, first: Option<Body>) -> Result<(), Error> {
     let size = ctx.shared.with_planner(|p| p.size());
     let by_size = u32::try_from(size.div_ceil(INITIAL_PIECE)).unwrap_or(u32::MAX);
     let max = max.min(by_size.max(1)).max(1);
+    ctx.shared
+        .adaptive
+        .lock()
+        .unwrap()
+        .configure(1 + ctx.extra_clients.len(), max as usize);
     // A POST the server hasn't shown to take ranges: one connection, until a 206 says the
     // others may follow (a second POST may do the form's work twice).
     let mut held = ctx.wait_for_ranges;
@@ -3011,6 +3061,25 @@ async fn worker(ctx: Arc<Ctx>, id: WorkerId, mut first: Option<Body>) -> Result<
         if ctx.cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
+        if lanes > 1 && first.is_none() {
+            // Park excess workers between ranges, never while they own unflushed bytes.
+            loop {
+                let delay = ctx
+                    .shared
+                    .adaptive
+                    .lock()
+                    .unwrap()
+                    .wait(std::time::Instant::now());
+                let Some(delay) = delay else { break };
+                if ctx.shared.with_planner(|p| p.is_complete()) {
+                    return Ok(());
+                }
+                tokio::select! {
+                    _ = ctx.cancel.cancelled() => return Err(Error::Cancelled),
+                    _ = tokio::time::sleep(delay) => {}
+                }
+            }
+        }
         let Some(a) = ctx.shared.with_planner(|p| p.assign(id, after.take())) else {
             ctx.shared.conn(id, |c| c.status = ConnStatus::Finished);
             return Ok(());
@@ -3044,6 +3113,15 @@ async fn worker(ctx: Arc<Ctx>, id: WorkerId, mut first: Option<Body>) -> Result<
             0
         } else {
             a.written.min(ctx.opts.verify_overlap)
+        };
+        let lane = if lanes > 1 && !whole {
+            ctx.shared
+                .adaptive
+                .lock()
+                .unwrap()
+                .pick(lane, std::time::Instant::now())
+        } else {
+            lane
         };
         let mut lane = ctx
             .shared
@@ -3083,6 +3161,16 @@ async fn worker(ctx: Arc<Ctx>, id: WorkerId, mut first: Option<Body>) -> Result<
             } else {
                 lane = 0;
             }
+        }
+        if lanes > 1 {
+            let mut control = ctx.shared.adaptive.lock().unwrap();
+            if !whole && control.blocked(lane, std::time::Instant::now()) {
+                // A spent budget can otherwise accidentally send work to a throttled primary.
+                drop(control);
+                ctx.shared.with_planner(|p| p.release(id));
+                return Err(Error::Throttled(StatusCode::TOO_MANY_REQUESTS, None));
+            }
+            control.enter(lane);
         }
         previous_lane = Some(lane);
         let began = std::time::Instant::now();
@@ -3129,6 +3217,13 @@ async fn worker(ctx: Arc<Ctx>, id: WorkerId, mut first: Option<Body>) -> Result<
             }
             Err(e) => Err(e),
         };
+        if lanes > 1 {
+            let mut control = ctx.shared.adaptive.lock().unwrap();
+            control.leave(lane);
+            if let Err(Error::Throttled(_, delay)) = &result {
+                control.throttle(lane, *delay, std::time::Instant::now());
+            }
+        }
         let grant_was_unlimited = grant.is_none();
         drop(grant);
         match result {
@@ -3198,6 +3293,15 @@ async fn worker(ctx: Arc<Ctx>, id: WorkerId, mut first: Option<Body>) -> Result<
                         }
                     }
                 }
+                if lanes > 1 && matches!(e, Error::Throttled(..)) && failures < ctx.opts.max_retries
+                {
+                    failures += 1;
+                    ctx.shared.event(format!(
+                        "Adapter {} throttled. Delaying requests on this adapter.",
+                        lane + 1
+                    ));
+                    continue;
+                }
                 // Shed: reconnect at once for the rest of the segment (not a failure).
                 if matches!(e, Error::SlowConnection) {
                     ctx.shared.event(format!("Connection {}: {e}", id + 1));
@@ -3212,7 +3316,8 @@ async fn worker(ctx: Arc<Ctx>, id: WorkerId, mut first: Option<Body>) -> Result<
                 // others fill the cap. Below it the server most likely still counts a connection
                 // of ours that just closed (a shed or a split reconnects at once): retry as usual
                 // (benchmark 2026-10-29: retiring here left 50 MiB on one connection for 12 s).
-                if e.refused()
+                if lanes == 1
+                    && e.refused()
                     && others
                     && let Some(limits) = &ctx.opts.host_limits
                 {
@@ -3451,6 +3556,20 @@ fn expects_web_page(dest: &Path, content_type: Option<&str>) -> bool {
         })
 }
 
+// The worker alone owns and commits the winning bytes. Dropping the other
+// read cannot leave a second writer or count the same progress twice.
+async fn tail_bytes(body: &mut Body, len: usize) -> Result<Bytes, Error> {
+    let mut data = Vec::with_capacity(len);
+    while data.len() < len {
+        let part = body.chunk().await?.ok_or(Error::ShortBody)?;
+        if part.len() > len - data.len() {
+            return Err(Error::BadRange("oversized tail".into()));
+        }
+        data.extend_from_slice(&part);
+    }
+    Ok(Bytes::from(data))
+}
+
 /// Stream a response into the file at `from`. `Some(end)` when the segment is complete,
 /// `None` when the segment was taken over by another connection.
 ///
@@ -3481,14 +3600,79 @@ async fn receive(
     let mut on_disk = Duration::ZERO;
     let mut received = 0u64;
     let mut checked = started;
+    let mut raced = false;
+    let mut credited = lane;
     loop {
+        let at = pos + buf.len() as u64;
+        let helper = if !raced
+            && verify == 0
+            && !ctx.extra_clients.is_empty()
+            && started.elapsed().saturating_sub(on_disk) > Duration::from_millis(750)
+            && ctx.ranges.load(Ordering::SeqCst) == RANGES_YES
+            && grant.is_none()
+            && ctx.shared.limiter.get().is_none()
+            && ctx.opts.global.as_ref().is_none_or(|g| g.get().is_none())
+            && ctx.shared.with_planner(|p| {
+                p.active_workers() == 1
+                    && p.size() - p.downloaded() <= BATCH as u64
+                    && p.room(id, at) == Some(to.saturating_sub(at))
+            })
+            && at < to
+            && to - at <= BATCH as u64
+            && (ctx.opts.checksum.is_some()
+                || ctx
+                    .validators
+                    .lock()
+                    .unwrap()
+                    .if_range(ctx.target().url.host_str())
+                    .is_some())
+        {
+            let now = std::time::Instant::now();
+            let c = ctx.shared.adaptive.lock().unwrap();
+            let stalled = ctx.shared.stalled.lock().unwrap();
+            (0..1 + ctx.extra_clients.len()).find(|&i| {
+                i != lane
+                    && c.can_help()
+                    && !c.blocked(i, now)
+                    && stalled.available(i, 1 + ctx.extra_clients.len(), now) == Some(i)
+                    && ctx.opts.budgets.get(i).is_none_or(Option::is_none)
+            })
+        } else {
+            None
+        };
         let next = tokio::select! {
             _ = ctx.cancel.cancelled() => {
                 // Paused or stopped: keep what arrived (it is claimed, so it is ours to write).
                 flush(ctx, id, &mut pos, &mut buf).await?;
                 return Err(Error::Cancelled);
             }
-            n = body.chunk() => n,
+            n = async {
+                if let Some(other)=helper {
+                    raced=true;
+                    ctx.shared.event("Racing the last slow range on an idle adapter");
+                    let len=(to-at) as usize;
+                    let original=tail_bytes(&mut body,len);
+                    let challenger=async {
+                        let client=if other==0 {&ctx.client}else{&ctx.extra_clients[other-1]};
+                        let mut response=request(ctx,client,&ctx.target(),at,to).await?;
+                        tail_bytes(&mut response,len).await
+                    };
+                    tokio::pin!(original,challenger);
+                    tokio::select!{
+                        result=&mut original=>result.map(Some),
+                        result=&mut challenger=>match result {
+                            Ok(bytes)=>{credited=other;ctx.shared.conn(id,|c|c.lane=other);Ok(Some(bytes))}
+                            Err(e) if e.is_fatal()=>Err(e),
+                            Err(e)=>{
+                                if let Error::Throttled(_,delay)=e {
+                                    ctx.shared.adaptive.lock().unwrap().throttle(other,delay,std::time::Instant::now());
+                                }
+                                original.await.map(Some)
+                            }
+                        }
+                    }
+                }else{body.chunk().await}
+            } => n,
             _ = tokio::time::sleep(Duration::from_secs(3)), if !ctx.extra_clients.is_empty() && ctx.ranges.load(Ordering::SeqCst)==RANGES_YES =>
                 Err(Error::Net { kind: NetKind::Timeout, cause: "range stream stalled".into() }),
         };
@@ -3563,7 +3747,8 @@ async fn receive(
                 if n < want {
                     refund(want - n);
                 }
-                if received == 0
+                if ctx.extra_clients.is_empty()
+                    && received == 0
                     && n > 0
                     && let Some(limits) = &ctx.opts.host_limits
                 {
@@ -3578,7 +3763,14 @@ async fn receive(
                 buf.extend_from_slice(&chunk[..n as usize]);
                 ctx.shared.held.fetch_add(n, Ordering::Relaxed);
                 received += n;
-                if let Some(counter) = ctx.opts.route_bytes.as_ref().and_then(|v| v.get(lane)) {
+                if !ctx.extra_clients.is_empty() && n > 0 {
+                    ctx.shared
+                        .adaptive
+                        .lock()
+                        .unwrap()
+                        .record(lane, n, std::time::Instant::now());
+                }
+                if let Some(counter) = ctx.opts.route_bytes.as_ref().and_then(|v| v.get(credited)) {
                     counter.fetch_add(n, Ordering::Relaxed);
                 }
                 if checked.elapsed() >= Duration::from_millis(500) {
@@ -3613,7 +3805,7 @@ async fn receive(
                 note_best(ctx, received, started.elapsed().saturating_sub(on_disk));
                 // A segment another connection shortened leaves an HTTP body far from its end
                 // (dropped); an FTP session is kept either way.
-                if err.is_none() && (pos >= to || matches!(body, Body::Ftp(_))) {
+                if !raced && err.is_none() && (pos >= to || matches!(body, Body::Ftp(_))) {
                     // Not past a stop (`stop_connections` waits for this connection).
                     tokio::select! {
                         _ = ctx.cancel.cancelled() => {}
@@ -3660,7 +3852,7 @@ fn note_best(ctx: &Ctx, received: u64, on_net: Duration) {
 fn should_shed(ctx: &Ctx, id: WorkerId, speed: u64, elapsed: Duration, at: u64) -> bool {
     let limited = ctx.shared.limiter.get().is_some()
         || ctx.opts.global.as_ref().is_some_and(|g| g.get().is_some());
-    if !ctx.opts.shed_slow || limited || elapsed < SHED_GRACE {
+    if !ctx.extra_clients.is_empty() || !ctx.opts.shed_slow || limited || elapsed < SHED_GRACE {
         return false;
     }
     let best = ctx.shared.best_speed.load(Ordering::Relaxed);
@@ -3683,12 +3875,20 @@ async fn flush(
         let file = ctx.file.clone();
         let at = *pos;
         let slow = ctx.opts.slow_flush.clone();
+        let write_started = std::time::Instant::now();
         let written = tokio::task::spawn_blocking(move || {
             let _waits_for_flush = slow.as_ref().map(|s| s.gate.read().unwrap());
             write_all_at(&file, at, &data)
         })
         .await
         .expect("writer panicked");
+        if !ctx.extra_clients.is_empty() {
+            ctx.shared
+                .adaptive
+                .lock()
+                .unwrap()
+                .disk(write_started.elapsed(), std::time::Instant::now());
+        }
         ctx.shared.held.fetch_sub(n, Ordering::Relaxed);
         written?;
     }

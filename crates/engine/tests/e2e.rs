@@ -2058,3 +2058,62 @@ async fn compare_bound_https_with_curl() {
     assert_eq!(out.size, 11030264);
     assert!(std::fs::read(out.path).unwrap() == reference);
 }
+
+#[tokio::test]
+async fn bonded_busy_lane_does_not_hold_up_healthy_lane() {
+    let lab = server("").await;
+    let opts = lab_options(&[1, 2], 8 << 20);
+    let counts = opts.route_bytes.clone().unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(8),
+        fetch(&lab, "/gen/8M/busy.bin?seed=23&busy-second=1", 23, opts),
+    )
+    .await
+    .unwrap();
+    assert_eq!(counts[1].load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(
+        counts[0].load(std::sync::atomic::Ordering::Relaxed),
+        8 << 20
+    );
+}
+
+#[tokio::test]
+async fn bonded_tail_race_commits_once() {
+    let lab = server("").await;
+    lab.set_peer_rate([127, 0, 0, 1].into(), 2 << 20);
+    lab.set_peer_rate([127, 0, 0, 2].into(), 512 << 10);
+    let mut opts = lab_options(&[1, 2], 4 << 20);
+    opts.max_connections = 2;
+    opts.min_split = 1 << 20;
+    let counts = opts.route_bytes.clone().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("tail.bin");
+    let dl = Download::start_or_resume(
+        Request {
+            url: lab.url("/gen/4M/tail.bin?seed=23").parse().unwrap(),
+            headers: Default::default(),
+            dest: Destination::File(dest.clone()),
+        },
+        mdm_engine::state::state_path(&dest),
+        opts,
+        None,
+    );
+    let mut raced = false;
+    for _ in 0..500 {
+        let s = dl.snapshot();
+        raced |= s.events.iter().any(|e| e.text.contains("Racing the last"));
+        if raced || s.downloaded >= 4 << 20 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(dl.wait().await.unwrap().size, 4 << 20);
+    assert!(raced, "received {counts:?}");
+    assert_eq!(
+        counts
+            .iter()
+            .map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+            .sum::<u64>(),
+        4 << 20
+    );
+}

@@ -124,17 +124,18 @@ pub const fn mark(source: &'static str) -> &'static str {
 
 /// The translation of `source` (English); `source` itself when there is none.
 pub fn t(source: &str) -> &str {
-    i18n().t(lang(), source)
+    branded(i18n().t(lang(), source))
 }
 
 /// The translation of `source` in `context` (the same English with different meanings).
 pub fn tc<'a>(context: &str, source: &'a str) -> &'a str {
-    i18n().tc(lang(), context, source)
+    branded(i18n().tc(lang(), context, source))
 }
 
 /// A count: `one` / `other` templates with `{n}` (plural rules of the language).
 pub fn tn(n: u64, one: &str, other: &str) -> String {
-    i18n().trn(lang(), n, one, other)
+    let s = i18n().trn(lang(), n, one, other);
+    brand_text(&s)
 }
 
 /// Fill a translated template's `{name}` slots.
@@ -358,5 +359,44 @@ mod tests {
             let rate = craft_i18n::strip_isolates(&i.measure(l, 512.0, 3, "{n} KB/sec"));
             assert!(rate.contains(speed), "{code}: {rate}");
         }
+    }
+}
+
+// Keep upstream translation keys stable. Only rebrand catalog text, before
+// interpolation, so filenames, URLs and other user data remain untouched.
+fn brand_text(s: &str) -> String {
+    s.replace("Mister Download Manager", "Jetril")
+        .replace("MDM", "Jetril")
+}
+
+fn branded(label: &str) -> &str {
+    if !label.contains("MDM") && !label.contains("Mister Download Manager") {
+        return label;
+    }
+    static LABELS: OnceLock<std::collections::HashMap<&'static str, String>> = OnceLock::new();
+    LABELS
+        .get_or_init(|| {
+            catalogs()
+                .iter()
+                .flat_map(|(_, _, text)| text.lines())
+                .flat_map(|line| line.split('\t'))
+                .filter(|v| v.contains("MDM") || v.contains("Mister Download Manager"))
+                .map(|v| (v, brand_text(v)))
+                .collect()
+        })
+        .get(label)
+        .map_or(label, String::as_str)
+}
+
+#[test]
+fn jetril_dialog_labels() {
+    for label in [
+        "Mister Download Manager crash report",
+        "Mister Download Manager stopped responding",
+        "End and restart MDM",
+        "Restart MDM",
+        "Both are open source. MDM gets them from their official releases with its own downloader and checks each file's signature before it runs. About 100 MB, once.",
+    ] {
+        assert!(branded(label).contains("Jetril"), "{label}");
     }
 }

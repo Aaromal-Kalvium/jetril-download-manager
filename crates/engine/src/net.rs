@@ -6,12 +6,8 @@
 //! switch, and it fails closed: when the adapter is gone, has lost its address, or has no route
 //! to a server, the connection fails instead of taking the normal one.
 //!
-//! - **Windows** binds the adapter's own address (`local_address`). From Vista on, Windows uses
-//!   the strong host model: a packet with an adapter's source address only leaves through that
-//!   adapter. hyper (under reqwest) binds one address only, so a client bound to an IPv4 address
-//!   must never be handed an IPv6 one (it would bind `[::]` and take the normal route): the
-//!   resolver keeps only the bound family, and IP literals in addresses, proxies and redirects are
-//!   checked ([`Binding::allows`]).
+//! - **Windows** pins the outgoing interface and binds its local address before connecting.
+//!   The resolver and connector both restrict the address family.
 //! - **Linux** binds the device (`SO_BINDTODEVICE`, allowed without privileges since Linux 5.7).
 //!   An address alone would not be enough there: Linux routes by destination (weak host model), so
 //!   a packet with the VPN's address could still leave through the Ethernet adapter.
@@ -122,7 +118,7 @@ impl Binding {
 
     /// Bind `socket` (not yet connected) so that it can only reach `dst` through this adapter.
     fn pin(&self, socket: &socket2::Socket, dst: SocketAddr) -> std::io::Result<()> {
-        // Windows: the strong host model makes the source address enough.
+        // Pin both the adapter and the source address.
         #[cfg(windows)]
         {
             let local = match dst {
@@ -130,6 +126,7 @@ impl Binding {
                 SocketAddr::V6(_) => self.v6.map(IpAddr::V6),
             }
             .ok_or_else(|| std::io::Error::other("no address of that family"))?;
+            pin_windows(socket, local)?;
             socket.bind(&SocketAddr::new(local, 0).into())
         }
         // Linux: the device itself (an address alone would not hold, see the module's notes).
@@ -227,7 +224,16 @@ pub fn bind_client(
         Route::Bound(b) => {
             #[cfg(windows)]
             {
-                Ok(builder.local_address(b.windows_local()))
+                let ip = b.windows_local().ok_or_else(|| NetError::Down {
+                    label: b.label.clone(),
+                })?;
+                if !ip.is_loopback() && owner(ip).ok() != Some(b.index) {
+                    return Err(NetError::Down {
+                        label: b.label.clone(),
+                    });
+                }
+                hyper_util::client::legacy::connect::install_source_pin(pin_windows);
+                Ok(builder.local_address(ip))
             }
             #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
             {
@@ -590,5 +596,76 @@ mod tests {
         };
         let err = tcp_connect(&down, addr).await.unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::NetworkUnreachable);
+    }
+}
+
+#[cfg(windows)]
+fn owner(ip: IpAddr) -> std::io::Result<u32> {
+    let mut indices = adapters()
+        .into_iter()
+        .filter(|nic| match ip {
+            IpAddr::V4(v) => nic.v4.contains(&v),
+            IpAddr::V6(v) => nic.v6.contains(&v),
+        })
+        .map(|nic| nic.index);
+    indices
+        .next()
+        .filter(|idx| *idx != 0 && indices.next().is_none())
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::AddrNotAvailable,
+                "missing or ambiguous adapter",
+            )
+        })
+}
+
+#[cfg(windows)]
+fn pin_windows(socket: &socket2::Socket, ip: IpAddr) -> std::io::Result<()> {
+    if ip.is_loopback() || ip.is_unspecified() {
+        return Ok(());
+    }
+    set_interface(socket, ip.is_ipv4(), owner(ip)?)
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)] // Two Winsock calls with a DWORD and an error lookup.
+fn set_interface(sock: &socket2::Socket, v4: bool, index: u32) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::*;
+    if index == 0 {
+        return Err(std::io::Error::other("invalid interface index"));
+    }
+    let (level, key, value) = if v4 {
+        (IPPROTO_IP, IP_UNICAST_IF, index.to_be())
+    } else {
+        (IPPROTO_IPV6, IPV6_UNICAST_IF, index)
+    };
+    let fd = sock.as_raw_socket() as SOCKET;
+    let mut got = 0u32;
+    let mut len = 4;
+    // SAFETY: the socket lives throughout both calls. Both buffers hold a DWORD.
+    unsafe {
+        if setsockopt(fd, level, key, (&raw const value).cast(), len) != 0
+            || getsockopt(fd, level, key, (&raw mut got).cast(), &mut len) != 0
+        {
+            return Err(std::io::Error::from_raw_os_error(WSAGetLastError()));
+        }
+    }
+    // IPv4 takes network byte order on set and returns the native index on read.
+    if len != 4 || got != index {
+        return Err(std::io::Error::other("outgoing interface mismatch"));
+    }
+    Ok(())
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn windows_interface_roundtrip() {
+    use socket2::{Domain, Socket, Type};
+    for (domain, v4) in [(Domain::IPV4, true), (Domain::IPV6, false)] {
+        let socket = Socket::new(domain, Type::STREAM, None).unwrap();
+        assert!(set_interface(&socket, v4, 0).is_err());
+        // The Windows software loopback interface has index 1.
+        set_interface(&socket, v4, 1).unwrap();
     }
 }

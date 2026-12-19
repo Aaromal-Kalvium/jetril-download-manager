@@ -55,3 +55,11 @@ try {
 ## Physical verification still needed
 
 Repeat with Wi-Fi and two separately routed connections, a trusted range-capable file, a known digest and an agreed data allowance. Compare each connection alone against the combined transfer. Record overlapping activity, payload bytes by route, wall time and the final digest. Disconnect and restore a contributing adapter twice. Verify that a manual pause remains paused. Avoid storing private URLs or network addresses in reports.
+
+## Preview 16
+
+Windows uses a local patch to the locked hyper-util connector. It sets and reads back the unicast interface before connecting a bound TCP socket. Loopback fixtures exercise scheduling only. A missing or ambiguous source address fails the connection. The default, unbound client keeps ordinary routing.
+
+For eligible direct HTTP transfers, spare workers follow recent throughput. A 429 or 503 delays the responding adapter, with a 300-second maximum wait. Two slow writes reduce new work until write latency recovers. Already assigned writes continue. A slow final range of at most 256 KiB can be requested on an idle adapter if the file has a validator or checksum. This can spend extra network data. The worker commits only one copy. A capped route cannot be used as the helper and active speed limits disable the race.
+
+Run the engine library tests and the e2e tests matching "bonded_" to exercise these cases. Verify physical adapters separately. The performance figures above are historical.

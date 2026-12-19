@@ -48,7 +48,58 @@ pub fn current() -> &'static Theme {
 
 /// The active theme's colours in the current mode.
 pub fn colors() -> &'static Palette {
-    current().palette(dark())
+    let theme = current();
+    if theme.id != CLASSIC.id {
+        return theme.palette(dark());
+    }
+    // Share Jetril's surface and interaction colors across native utility windows.
+    static COLORS: std::sync::LazyLock<[Palette; 2]> = std::sync::LazyLock::new(|| {
+        [false, true].map(|dark| {
+            let mut c = *CLASSIC.palette(dark);
+            let color = |a: u32, b: u32| {
+                let n = if dark { a } else { b };
+                egui::Color32::from_rgb((n >> 16) as u8, (n >> 8) as u8, n as u8)
+            };
+            c.window = color(0x1c1e22, 0xf6f7fa);
+            c.text = color(0xf2f4f8, 0x1a1c22);
+            c.muted = color(0xb3b9c6, 0x566074);
+            c.field = color(0x151619, 0xffffff);
+            c.field_readonly = c.field;
+            c.list = c.field;
+            c.header = c.window;
+            c.tab_page = c.window;
+            c.tab = c.field;
+            c.button = color(0x2a2e36, 0xffffff);
+            c.button_hot = color(0x373e4e, 0xe9efff);
+            c.button_pressed = color(0x293754, 0xdce6ff);
+            c.button_border = color(0x484d59, 0xcbd1db);
+            c.button_bottom = c.button_border;
+            c.button_text = c.text;
+            c.field_border = c.button_border;
+            c.group_line = color(0x393d46, 0xdde1e9);
+            c.header_line = c.group_line;
+            c.list_frame = c.group_line;
+            c.table_line = c.group_line;
+            c.list_grid = c.group_line;
+            c.accent = color(0x92b1ff, 0x144fc7);
+            c.link = c.accent;
+            c.button_default_border = c.accent;
+            c.button_default_bottom = c.accent;
+            c.selection = color(0x244f9f, 0x225ad4);
+            c.button_accent = color(0x265cde, 0x2357d4);
+            c.button_accent_hot = color(0x3266e0, 0x194bc1);
+            c.button_accent_pressed = c.selection;
+            c.button_accent_bottom = c.selection;
+            c.button_accent_text = egui::Color32::WHITE;
+            c.button_accent_text_pressed = egui::Color32::WHITE;
+            c.progress_bar = color(0x779fff, 0x235bdd);
+            c.progress_track = c.group_line;
+            c.egui_widget = c.button;
+            c.egui_panel = c.window;
+            c
+        })
+    });
+    &COLORS[dark() as usize]
 }
 
 /// The active theme's sizes.

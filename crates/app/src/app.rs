@@ -270,7 +270,7 @@ fn take_place(item: &mut Item, target: PathBuf) {
 /// and they can start in the same moment, before the engine has reserved anything). None: it
 /// stays. A row with data of its own never moves, so a resume finds its pieces.
 fn place_to_take(item: &Item, items: &[Item]) -> Option<PathBuf> {
-    if item.downloaded > 0 || item.owns_resume_state() {
+    if item.downloaded > 0 {
         return None;
     }
     let dir = item.dest.parent()?;
@@ -285,6 +285,18 @@ fn place_to_take(item: &Item, items: &[Item]) -> Option<PathBuf> {
             .file_stem()
             .map(|s| s.to_string_lossy().to_lowercase())
     };
+    // Most starts have no name collision. Never open a sidecar on the UI
+    // thread just to discover that no other row could have reserved this name.
+    let collision = others().any(|o| {
+        if item.video.is_some() {
+            stem(o) == stem(item)
+        } else {
+            lower(&o.dest) == lower(&item.dest)
+        }
+    });
+    if !collision || item.owns_resume_state() {
+        return None;
+    }
     if item.video.is_some() {
         // yt-dlp takes any `<stem>.*` there as its own (#32): the stem has to be free.
         others()
@@ -2672,6 +2684,13 @@ impl App {
                     })
                     .collect(),
             );
+            self.dashboard.bindings.insert(
+                id,
+                std::iter::once(&opts.route)
+                    .chain(opts.extra_routes.iter())
+                    .cloned()
+                    .collect(),
+            );
             self.dashboard.bytes.insert(id, (names, bytes.clone()));
         }
         // Download File Info's open answer for it, if it has one (#28); used once.
@@ -2688,39 +2707,20 @@ impl App {
         // Resume whenever there is something to resume. If that fails, say why and keep the
         // data: starting over would overwrite it, and that is only ever the user's choice.
         let state = state_path(&item.dest);
-        let dl = if state.exists() {
-            match Download::resume(state, headers, opts) {
-                Ok(dl) => dl,
-                Err(e) => {
-                    item.status = Status::Error;
-                    item.error = Some(crate::errors::describe(&e));
-                    item.last_try = Some(model::now_stamp());
-                    self.dirty = true;
-                    return;
-                }
-            }
-        } else {
-            // Nothing to resume. A missing folder is created by the engine; a removed drive is
-            // reported without touching the progress shown for the data on it.
-            if item.dest.parent().is_none_or(std::path::Path::is_dir) {
-                item.downloaded = 0;
-            }
-            // A name nobody gave (the address's guess) is the server's to give: into the folder,
-            // under its Content-Disposition name (#28); the row follows the file made.
-            let dest = match item.dest.parent() {
-                Some(dir) if item.name_from_url => Destination::Dir(dir.to_owned()),
-                _ => Destination::File(item.dest.clone()),
-            };
-            Download::start_with(
-                Request {
-                    url: item.url.clone(),
-                    headers,
-                    dest,
-                },
-                opts,
-                kept,
-            )
+        let dest = match item.dest.parent() {
+            Some(dir) if item.name_from_url => Destination::Dir(dir.to_owned()),
+            _ => Destination::File(item.dest.clone()),
         };
+        let dl = Download::start_or_resume(
+            Request {
+                url: item.url.clone(),
+                headers,
+                dest,
+            },
+            state,
+            opts,
+            kept,
+        );
         item.note(if item.downloaded > 0 {
             // i18n: event log entry, past tense: the download resumed (just now)
             crate::i18n::t("Resumed")

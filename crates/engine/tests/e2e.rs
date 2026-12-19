@@ -1852,52 +1852,268 @@ async fn check_three_routes(limit: Option<u64>, stall: bool) {
     assert_eq!(first + second + third, size);
 }
 
+fn lab_route(n: u8) -> mdm_engine::Route {
+    mdm_engine::Route::Bound(std::sync::Arc::new(mdm_engine::net::Binding {
+        label: format!("lab-{n}"),
+        v4: Some([127, 0, 0, n].into()),
+        loopback_too: true,
+        ..Default::default()
+    }))
+}
+
+fn lab_options(peers: &[u8], size: usize) -> Options {
+    Options {
+        route: lab_route(peers[0]),
+        extra_routes: peers[1..].iter().copied().map(lab_route).collect(),
+        proxy: mdm_engine::Proxy::None,
+        route_bytes: Some(
+            (0..peers.len())
+                .map(|_| std::sync::atomic::AtomicU64::new(0))
+                .collect(),
+        ),
+        checksum: Some(sha256_of(23, size)),
+        ..fast_opts()
+    }
+}
+
 #[tokio::test]
 async fn local_bond_comparison() {
-    let limit: Option<u64> = None;
-    use mdm_engine::{Proxy, Route, net::Binding};
-    use std::sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    };
-
-    let bound = |ip: std::net::Ipv4Addr| {
-        Route::Bound(Arc::new(Binding {
-            label: ip.to_string(),
-            v4: Some(ip),
-            loopback_too: true,
-            ..Default::default()
-        }))
-    };
-    let counts: Arc<[AtomicU64; 3]> = Default::default();
-    let opts = Options {
-        proxy: Proxy::None,
-        route: bound([127, 0, 0, 1].into()),
-        extra_routes: vec![bound([127, 0, 0, 2].into()), bound([127, 0, 0, 3].into())],
-        budgets: vec![None, limit.map(|n| (Arc::new(AtomicU64::new(0)), n)), None],
-        route_bytes: Some(counts.clone()),
-        ..fast_opts()
-    };
-
-    let normal = server("rate=4M").await;
+    use std::sync::atomic::Ordering;
+    const SIZE: usize = 24 << 20;
+    let normal = server("").await;
+    for (peer, rate) in [(1, 8), (2, 5), (3, 3)] {
+        normal.set_peer_rate([127, 0, 0, peer].into(), rate << 20);
+    }
     for trial in 0..3 {
-        for mode in 0..4 {
-            let mut config = opts.clone();
-            if mode < 3 {
-                config.route = bound([127, 0, 0, mode + 1].into());
-                config.extra_routes.clear();
-            }
+        for peers in [&[1u8][..], &[2], &[3], &[1, 2, 3]] {
+            let opts = lab_options(peers, SIZE);
+            let counts = opts.route_bytes.clone().unwrap();
+            let dir = tempfile::tempdir().unwrap();
             let start = std::time::Instant::now();
-            fetch(&normal, "/gen/16M/compare.bin?seed=23", 23, config).await;
+            let out = Download::start(
+                Request {
+                    url: normal.url("/gen/24M/compare.bin?seed=23").parse().unwrap(),
+                    headers: Default::default(),
+                    dest: Destination::Dir(dir.path().to_owned()),
+                },
+                opts,
+            )
+            .wait()
+            .await
+            .unwrap();
+            let elapsed = start.elapsed();
+            let bytes: Vec<_> = counts.iter().map(|n| n.load(Ordering::Relaxed)).collect();
             println!(
-                "trial {trial} mode {mode} ms {}",
-                start.elapsed().as_millis()
+                "trial {trial} routes {peers:?} ms {} bytes {bytes:?}",
+                elapsed.as_millis()
             );
+            assert_eq!(out.size, SIZE as u64);
+            assert_eq!(bytes.iter().sum::<u64>(), out.size);
+            assert!(bytes.iter().all(|n| *n > 0));
+            tokio::time::timeout(SETTLE, normal.settled())
+                .await
+                .unwrap();
         }
     }
     let flaky = server("rate=4M&drop_after=300K&drop_every=3").await;
-    let (log, _) = fetch(&flaky, "/gen/16M/drop.bin?seed=23", 23, opts).await;
+    let (log, _) = fetch(
+        &flaky,
+        "/gen/16M/drop.bin?seed=23",
+        23,
+        lab_options(&[1, 2, 3], 16 << 20),
+    )
+    .await;
     let drops = log.iter().filter(|e| e.outcome == "dropped").count();
     println!("interrupted responses {drops}");
     assert!(drops >= 2);
+}
+
+#[tokio::test]
+async fn bonded_repeated_loss_and_return() {
+    use std::sync::atomic::Ordering;
+    use tokio::time::{Duration, sleep, timeout};
+    let s = server("").await;
+    for peer in 1..=3 {
+        s.set_peer_rate([127, 0, 0, peer].into(), 2 << 20);
+    }
+    let opts = lab_options(&[1, 2, 3], 96 << 20);
+    let counts = opts.route_bytes.clone().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let dl = Download::start(
+        Request {
+            url: s.url("/gen/96M/recovery.bin?seed=23").parse().unwrap(),
+            headers: Default::default(),
+            dest: Destination::Dir(dir.path().to_owned()),
+        },
+        opts,
+    );
+    let read = |idx: usize| counts[idx].load(Ordering::Relaxed);
+    timeout(Duration::from_secs(45), async {
+        for idx in [0usize, 2] {
+            while read(idx) < 512 * 1024 {
+                sleep(Duration::from_millis(50)).await;
+            }
+            let addr = [127, 0, 0, idx as u8 + 1].into();
+            let other = (idx + 1) % 3;
+            let before = read(other);
+            s.set_peer_rate(addr, 0);
+            sleep(Duration::from_millis(1300)).await;
+            assert!(read(other) > before, "other route did not progress");
+            let cut = read(idx);
+            s.set_peer_rate(addr, 2 << 20);
+            let returning = std::time::Instant::now();
+            while read(idx) < cut + 256 * 1024 {
+                assert!(
+                    returning.elapsed() < Duration::from_secs(14),
+                    "route {idx}, counters {} {} {}, events {:?}",
+                    read(0),
+                    read(1),
+                    read(2),
+                    dl.snapshot()
+                        .events
+                        .iter()
+                        .map(|e| &e.text)
+                        .collect::<Vec<_>>()
+                );
+                sleep(Duration::from_millis(50)).await;
+            }
+            println!("route {} resumed after {} bytes", idx + 1, cut);
+        }
+        let out = dl.wait().await.unwrap();
+        assert_eq!(out.size, 96 << 20);
+        assert_eq!(read(0) + read(1) + read(2), out.size);
+        println!(
+            "verified {} bytes across {}, {}, {}",
+            out.size,
+            read(0),
+            read(1),
+            read(2)
+        );
+        assert!(s.log().iter().filter(|e| e.outcome == "dropped").count() >= 2);
+    })
+    .await
+    .expect("a disconnected route did not return");
+}
+
+#[tokio::test]
+async fn rejects_inconsistent_bonded_ranges() {
+    for fault in ["wrong-end", "changed-etag"] {
+        let lab = server(&format!("rate=2M&range_fault={fault}")).await;
+        let mut opts = lab_options(&[1, 2], 4 << 20);
+        opts.checksum = None;
+        let dir = tempfile::tempdir().unwrap();
+        let result = Download::start(
+            Request {
+                url: lab.url("/gen/4M/invalid.bin?seed=23").parse().unwrap(),
+                headers: Default::default(),
+                dest: Destination::Dir(dir.path().to_owned()),
+            },
+            opts,
+        )
+        .wait()
+        .await;
+        assert!(
+            matches!(
+                result,
+                Err(mdm_engine::Error::BadRange(_) | mdm_engine::Error::FileChanged)
+            ),
+            "accepted invalid response: {fault}"
+        );
+        assert!(!dir.path().join("invalid.bin").exists());
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires an adapter and a curl reference file, about 11 MiB"]
+async fn compare_bound_https_with_curl() {
+    let name = std::env::var("JETRIL_TEST_ADAPTER").unwrap();
+    let reference = std::fs::read(std::env::var_os("JETRIL_CURL_REFERENCE").unwrap()).unwrap();
+    assert_eq!(reference.len(), 11030264);
+    let route = mdm_engine::net::route_for(&name, &mdm_engine::net::adapters());
+    assert!(matches!(route, mdm_engine::Route::Bound(_)));
+    let expected = mdm_engine::verify::Hash::parse(
+        "c87f000e3dae1a572e98e81daeb622f8bc6f22664093fc9c70989b5f0018d49b",
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let out = Download::start(
+        Request {
+            url: "https://www.python.org/ftp/python/3.12.0/python-3.12.0-embed-amd64.zip"
+                .parse()
+                .unwrap(),
+            headers: Default::default(),
+            dest: Destination::Dir(dir.path().to_owned()),
+        },
+        Options {
+            route,
+            proxy: mdm_engine::Proxy::None,
+            checksum: Some(expected),
+            max_retries: 1,
+            ..fast_opts()
+        },
+    )
+    .wait()
+    .await
+    .unwrap();
+    assert_eq!(out.size, 11030264);
+    assert!(std::fs::read(out.path).unwrap() == reference);
+}
+
+#[tokio::test]
+async fn bonded_busy_lane_does_not_hold_up_healthy_lane() {
+    let lab = server("").await;
+    let opts = lab_options(&[1, 2], 8 << 20);
+    let counts = opts.route_bytes.clone().unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(8),
+        fetch(&lab, "/gen/8M/busy.bin?seed=23&busy-second=1", 23, opts),
+    )
+    .await
+    .unwrap();
+    assert_eq!(counts[1].load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(
+        counts[0].load(std::sync::atomic::Ordering::Relaxed),
+        8 << 20
+    );
+}
+
+#[tokio::test]
+async fn bonded_tail_race_commits_once() {
+    let lab = server("").await;
+    lab.set_peer_rate([127, 0, 0, 1].into(), 2 << 20);
+    lab.set_peer_rate([127, 0, 0, 2].into(), 512 << 10);
+    let mut opts = lab_options(&[1, 2], 4 << 20);
+    opts.max_connections = 2;
+    opts.min_split = 1 << 20;
+    let counts = opts.route_bytes.clone().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("tail.bin");
+    let dl = Download::start_or_resume(
+        Request {
+            url: lab.url("/gen/4M/tail.bin?seed=23").parse().unwrap(),
+            headers: Default::default(),
+            dest: Destination::File(dest.clone()),
+        },
+        mdm_engine::state::state_path(&dest),
+        opts,
+        None,
+    );
+    let mut raced = false;
+    for _ in 0..500 {
+        let s = dl.snapshot();
+        raced |= s.events.iter().any(|e| e.text.contains("Racing the last"));
+        if raced || s.downloaded >= 4 << 20 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(dl.wait().await.unwrap().size, 4 << 20);
+    assert!(raced, "received {counts:?}");
+    assert_eq!(
+        counts
+            .iter()
+            .map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+            .sum::<u64>(),
+        4 << 20
+    );
 }

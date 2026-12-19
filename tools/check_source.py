@@ -2,7 +2,7 @@
 from pathlib import Path
 import sys, re, zipfile, hashlib, io
 root=Path(__file__).resolve().parents[1]
-allowed=set('crates docs extension i18n .github notices art tools upstream'.split())
+allowed=set('crates docs extension i18n .github notices art tools upstream vendor'.split())
 files=set('ARCHITECTURE.md ATTRIBUTION.md AUDIT.md Cargo.lock Cargo.toml CONTRIBUTING.md DEPENDENCIES.tsv LICENSE NOTICE-REVIEW.md VULNERABILITIES.md NOTICE.md README.md SECURITY.md rust-toolchain.toml .gitignore .gitattributes'.split())
 bad=re.compile(r'(?i)(^|/)(?:\.env(?:\..*)?|[^/]*-signer\.txt|downloads\.json.*|ranges-.*\.json|ipc\.json|id_(?:rsa|ed25519)|cookies\.txt|\.git|target|node_modules|__pycache__)(?:$|/)|\.(?:pfx|pem|key|p12|exe|dll|msi|dmp|freview|sqlite3?|log|bak|db|7z|rar|torrent)$')
 personal=Path.home().name
@@ -20,6 +20,10 @@ def inspect(name,data):
     if name=='crates/tools/src/proc.rs':
         for sample in [b'u%40me:p%3Ass',b'me:secret']:
             data=data.replace(b'http://'+sample+b'@127.0.0.1:10808/',b'local-proxy-test')
+    if name=='vendor/hyper-util/src/client/proxy/matcher.rs':
+        # Upstream documentation and proxy authentication unit test fixtures.
+        for sample in [b'https://' + b'Aladdin:opensesame@localhost:8887', b'http://' + b'Aladdin:opensesame@y.ep']:
+            data=data.replace(sample,b'proxy-example')
     for i,pattern in enumerate(signatures):
         if re.search(pattern,data):raise ValueError((name,i))
 def verify():

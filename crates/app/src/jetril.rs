@@ -208,7 +208,15 @@ fn batch_lines(input: &str) -> (Vec<&str>, usize, Option<usize>) {
         // Embedded URLs in query parameters can be legitimate.
         if let Some((_, tail)) = s.split_once("://") {
             let head = tail.split('?').next().unwrap_or(tail);
-            if head.contains("https://") || head.contains("http://") {
+            if head
+                .as_bytes()
+                .windows(7)
+                .any(|w| w.eq_ignore_ascii_case(b"http://"))
+                || head
+                    .as_bytes()
+                    .windows(8)
+                    .any(|w| w.eq_ignore_ascii_case(b"https://"))
+            {
                 joined.get_or_insert(i + 1);
             }
         }
@@ -219,6 +227,145 @@ fn batch_lines(input: &str) -> (Vec<&str>, usize, Option<usize>) {
         }
     }
     (links, repeated, joined)
+}
+
+// Keep standalone URLs byte-for-byte. Offer extraction only for pasted mixed text.
+fn text_links(input: &str) -> Vec<&str> {
+    static URLS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"(?i)\b(?:https?://|magnet:\?)[^\s<>"`]+"#).unwrap()
+    });
+    let mut seen = std::collections::HashSet::new();
+    URLS.find_iter(input)
+        .filter_map(|m| {
+            let mut raw = m.as_str();
+            if !raw.contains(['?', '#']) {
+                raw = raw.trim_end_matches(['.', ',', ';', '!']);
+            }
+            if input[..m.start()].ends_with('(') && raw.ends_with(')') && !raw.contains('(') {
+                raw = &raw[..raw.len() - 1];
+            }
+            let u = url::Url::parse(raw).ok()?;
+            (raw.len() <= 16384
+                && u.username().is_empty()
+                && u.password().is_none()
+                && (matches!(u.scheme(), "https" | "http")
+                    || mdm_torrent::Source::magnet(raw).is_some())
+                && seen.insert(raw))
+            .then_some(raw)
+        })
+        .collect()
+}
+
+#[test]
+fn extract_mixed_text() {
+    let s = "Mirror (HTTPS://files.example/test.zip). More https://files.example/a?key=abc! https://files.example/a?key=abc! <https://user@files.example/private>";
+    assert_eq!(
+        text_links(s),
+        vec![
+            "HTTPS://files.example/test.zip",
+            "https://files.example/a?key=abc!"
+        ]
+    );
+}
+
+// Only expand listings on explicit request. Plain batches go straight to the file probes.
+fn listing_inputs(input: &str) -> Option<Vec<url::Url>> {
+    let mut pages = Vec::new();
+    for line in input.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        if pages.len() >= 20 || line.len() > 16384 || line.contains(char::is_whitespace) {
+            return None;
+        }
+        let page = url::Url::parse(line).ok()?;
+        if page.scheme() != "https" || !page.username().is_empty() || page.password().is_some() {
+            return None;
+        }
+        if !pages.contains(&page) {
+            pages.push(page);
+        }
+    }
+    (!pages.is_empty() && batch_lines(input).2.is_none()).then_some(pages)
+}
+
+#[derive(Default)]
+struct ListingBatch {
+    links: Vec<String>,
+    seen: std::collections::HashSet<String>,
+    unchanged: usize,
+    bytes: usize,
+}
+impl ListingBatch {
+    fn include(
+        &mut self,
+        original: &str,
+        files: Result<Vec<String>, String>,
+    ) -> Result<(), String> {
+        let files = match files {
+            Ok(files) if !files.is_empty() => files,
+            _ => {
+                self.unchanged += 1;
+                vec![original.to_owned()]
+            }
+        };
+        for file in files {
+            if self.seen.insert(file.clone()) {
+                self.bytes += file.len();
+                if self.links.len() >= 2000 || self.bytes > 4_000_000 {
+                    return Err(
+                        "Too many results. Collect fewer pages at once. Original links kept."
+                            .into(),
+                    );
+                }
+                self.links.push(file);
+            }
+        }
+        Ok(())
+    }
+}
+
+async fn expand_listings(
+    pages: Vec<(url::Url, mdm_engine::Options)>,
+    nested: bool,
+) -> Result<(Vec<String>, usize), String> {
+    let mut batch = ListingBatch::default();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    for (page, opts) in pages {
+        if tokio::time::Instant::now() >= deadline {
+            batch.include(page.as_str(), Err("Timeout".into()))?;
+            continue;
+        }
+        let result = tokio::time::timeout_at(
+            deadline,
+            mdm_engine::sites::collect_listing(page.clone(), opts, nested),
+        )
+        .await;
+        let files = result.unwrap_or_else(|_| Err("Collection timed out".into()));
+        batch.include(page.as_str(), files)?;
+    }
+    Ok((batch.links, batch.unchanged))
+}
+
+#[test]
+fn mixed_listings_preserve_unresolved_and_deduplicate() {
+    let pages =
+        listing_inputs("https://a.example/set\nhttps://b.example/\nhttps://a.example/set").unwrap();
+    assert_eq!(pages.len(), 2);
+    assert!(listing_inputs("https://example.org/file.zipHtTpS://example.org/b").is_none());
+    assert!(listing_inputs("https://u@example.org/").is_none());
+    let mut batch = ListingBatch::default();
+    let file = "https://a.example/file.zip?token=abc!";
+    batch
+        .include(pages[0].as_str(), Ok(vec![file.into(), file.into()]))
+        .unwrap();
+    batch
+        .include(pages[1].as_str(), Err("verification".into()))
+        .unwrap();
+    assert_eq!(batch.links, vec![file, pages[1].as_str()]);
+    assert_eq!(batch.unchanged, 1);
+    assert!(
+        batch
+            .include("", Ok((0..2000).map(|i| i.to_string()).collect()))
+            .is_err()
+    );
 }
 
 #[test]
@@ -250,6 +397,48 @@ use std::sync::{
 };
 
 type Counts = (Vec<String>, Arc<[AtomicU64]>);
+struct PageCollection {
+    original: String,
+    results: std::sync::mpsc::Receiver<Result<(Vec<String>, usize), String>>,
+    worker: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for PageCollection {
+    fn drop(&mut self) {
+        self.worker.abort();
+    }
+}
+
+#[test]
+fn editing_and_cancel_discard_page_results() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    for edit in [true, false] {
+        let mut d = Dashboard::default();
+        let (tx, results) = std::sync::mpsc::channel();
+        let worker = rt.spawn(std::future::pending::<()>());
+        let monitor = worker.abort_handle();
+        d.collecting = Some(PageCollection {
+            original: d.links.clone(),
+            results,
+            worker,
+        });
+        tx.send(Ok((vec!["https://example.org/stale".into()], 0)))
+            .unwrap();
+        if edit {
+            d.links = "https://example.org/new".into();
+            d.poll_collection(&egui::Context::default());
+            assert_eq!(d.links, "https://example.org/new");
+        } else {
+            d.collecting = None;
+            assert!(d.links.is_empty());
+        }
+        rt.block_on(tokio::task::yield_now());
+        assert!(monitor.is_finished());
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Dashboard {
     pub(super) active_caps:
@@ -259,6 +448,7 @@ pub(super) struct Dashboard {
     pub(super) reservations: std::collections::HashMap<String, Arc<AtomicU64>>,
     retired: std::collections::HashMap<String, u64>,
     pub(super) rebinding: std::collections::BTreeSet<u64>,
+    pub(super) bindings: std::collections::HashMap<u64, Vec<mdm_engine::Route>>,
     route_check: Option<std::time::Instant>,
     notice: String,
     marked: std::collections::BTreeSet<u64>,
@@ -267,10 +457,7 @@ pub(super) struct Dashboard {
     pub bytes: std::collections::HashMap<u64, Counts>,
     filter: usize,
     adding: bool,
-    collecting: Option<(
-        String,
-        std::sync::mpsc::Receiver<Result<Vec<String>, String>>,
-    )>,
+    collecting: Option<PageCollection>,
     page_note: String,
     nested: bool,
     links: String,
@@ -281,8 +468,40 @@ pub(super) struct Dashboard {
     checked: Option<std::time::Instant>,
 }
 impl Dashboard {
+    fn poll_collection(&mut self, ctx: &egui::Context) {
+        let Some(collection) = &self.collecting else {
+            return;
+        };
+        if collection.original != self.links {
+            self.page_note = "Input changed. Collection discarded.".into();
+        } else {
+            match collection.results.try_recv() {
+                Ok(Ok((files, unchanged))) => {
+                    self.links = files.join("\n");
+                    self.page_note = format!(
+                        "{} unique links. {unchanged} original URLs kept for verification. Review to check availability.",
+                        files.len()
+                    );
+                }
+                Ok(Err(e)) => self.page_note = e,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.page_note = "Collection interrupted. Original links kept.".into()
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(200));
+                    return;
+                }
+            }
+        }
+        self.collecting = None;
+    }
+
     pub(super) fn retire_counts(&mut self, id: u64) {
         self.active_caps.remove(&id);
+        self.bindings.remove(&id);
+        if self.sample.as_ref().is_some_and(|s| s.0 == id) {
+            self.sample = None;
+        }
         if let Some((names, counts)) = self.bytes.remove(&id) {
             for (name, n) in names.into_iter().zip(counts.iter()) {
                 *self.retired.entry(name).or_default() += n.load(Ordering::Relaxed);
@@ -489,8 +708,23 @@ impl App {
                 }
             }
             let resume = i.resumable == Some(true);
+            // DHCP renewals and USB re-enumeration can leave the display name unchanged.
+            let rebound = changed
+                && self.dashboard.bindings.get(&i.id).is_some_and(|routes| {
+                    routes.iter().any(|route| {
+                        route.label().is_some_and(|name| {
+                            active.contains(name)
+                                && desired.contains(name)
+                                && mdm_engine::net::route_for(name, &self.dashboard.available)
+                                    != *route
+                        })
+                    })
+                });
             if limit.is_some()
-                || (changed && self.settings.auto_rebind && resume && active != desired)
+                || (changed
+                    && self.settings.auto_rebind
+                    && resume
+                    && (active != desired || rebound))
             {
                 changes.push((i.id, resume, limit.cloned()));
             }
@@ -1068,17 +1302,7 @@ impl App {
                             cancel = true;
                         }
                     });
-                    if let Some((original,rx))=&self.dashboard.collecting {
-                        if let Ok(result)=rx.try_recv(){
-                            if original==&self.dashboard.links {
-                                match result {
-                                    Ok(files)=>{self.dashboard.links=files.join("\n");self.dashboard.page_note="Review collected links before continuing.".into();}
-                                    Err(e)=>self.dashboard.page_note=e
-                                }
-                            }else{self.dashboard.page_note="Input changed. Collection discarded.".into();}
-                            self.dashboard.collecting=None;
-                        }else{ctx.request_repaint_after(std::time::Duration::from_millis(200));}
-                    }
+                    self.dashboard.poll_collection(&ctx);
                     ui.horizontal_wrapped(|ui|{
                         if ui.button("Browser selection").on_hover_text("Copy linked text from a rendered page in your browser. Adds HTTPS links for review.").clicked(){
                             let result=arboard::Clipboard::new().and_then(|mut c|c.get().html()).map_err(|_|"Select linked text in your browser and press Ctrl+C.".to_owned()).and_then(|h|mdm_engine::sites::copied_links(&h));
@@ -1087,18 +1311,20 @@ impl App {
                                 Err(e)=>self.dashboard.page_note=e
                             }
                         } ui.checkbox(&mut self.dashboard.nested,"Subfolders").on_hover_text("Public directory listings only. Up to four levels and 32 child folders.");
-                        let input=self.dashboard.links.trim();
-                        let page=url::Url::parse(input).ok().filter(|u| u.scheme()=="https" && u.username().is_empty() && u.password().is_none() && !input.chars().any(char::is_whitespace));
-                        if ui.add_enabled(page.is_some() && self.dashboard.collecting.is_none(),egui::Button::new("Collect from page")).on_hover_text("One public HTTPS listing. Replaces the page URL with supported file links for review.").clicked(){
-                            let page=page.unwrap();
-                            let opts=self.request_parts(&page,None,&Default::default(),true).opts;
+                        let pages=listing_inputs(&self.dashboard.links);
+                        if ui.add_enabled(pages.is_some() && self.dashboard.collecting.is_none(),egui::Button::new("Collect from pages")).on_hover_text("Scan up to 20 public HTTPS listings. Direct files and pages without results stay in the batch.").clicked()
+                            && let Some(pages)=pages {
+                            let jobs=pages.into_iter().map(|page|{
+                                let opts=self.request_parts(&page,None,&Default::default(),true).opts;
+                                (page,opts)
+                            }).collect::<Vec<_>>();
                             let (tx,rx)=std::sync::mpsc::channel();
-                            self.dashboard.collecting=Some((self.dashboard.links.clone(),rx));
-                            self.dashboard.page_note="Reading public page…".into();
+                            self.dashboard.page_note=format!("Reading {} public pages…",jobs.len());
                             let nested=self.dashboard.nested;
-                            self.rt.spawn(async move {
-                                let result=tokio::time::timeout(std::time::Duration::from_secs(60),mdm_engine::sites::collect_listing(page,opts,nested)).await; let _=tx.send(result.unwrap_or_else(|_|Err("Collection timed out".into())));
+                            let worker=self.rt.spawn(async move {
+                                let _=tx.send(expand_listings(jobs,nested).await);
                             });
+                            self.dashboard.collecting=Some(PageCollection{original:self.dashboard.links.clone(),results:rx,worker});
                         }
                     });
                     if !self.dashboard.page_note.is_empty(){ui.small(&self.dashboard.page_note);}
@@ -1139,11 +1365,18 @@ impl App {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .all(|s| {
-                            url::Url::parse(s).is_ok_and(|u| mdm_engine::supported(&u))
-                                || mdm_torrent::Source::magnet(s).is_some()
+                            !s.contains(char::is_whitespace) && (url::Url::parse(s).is_ok_and(|u| mdm_engine::supported(&u))
+                                || mdm_torrent::Source::magnet(s).is_some())
                         });
                     if !valid {
                         ui.colored_label(Color32::LIGHT_RED, "Check the link on each line.");
+                    }
+                    if !valid && self.dashboard.collecting.is_none() && self.dashboard.links.len()<=4_000_000 {
+                        let extracted=text_links(&self.dashboard.links);
+                        if !extracted.is_empty() && ui.button(format!("Extract {} links from text",extracted.len())).on_hover_text("Replace the text with the web and magnet links found in it. Review before starting.").clicked(){
+                            self.dashboard.links=extracted.join("\n");
+                            self.dashboard.page_note="Extracted links. Check the list before continuing.".into();
+                        }
                     }
                     self.dashboard.collecting.is_none() && valid && !self.dashboard.links.trim().is_empty()
                     });
@@ -1236,22 +1469,40 @@ pub struct FileGraph {
     #[serde(skip)]
     active: bool,
     #[serde(skip)]
+    baseline: Option<std::time::Instant>,
+    #[serde(skip)]
     previous: std::collections::HashMap<String, u64>,
     names: Vec<String>,
 }
 
 impl FileGraph {
     fn record(&mut self, item: &model::Item, routes: Option<&Counts>) {
-        let now = chrono::Utc::now()
-            .timestamp_millis()
-            .max(self.samples.back().map_or(0, |s| s.0));
+        self.record_at(
+            std::time::Instant::now(),
+            chrono::Utc::now().timestamp_millis(),
+            item.live.is_some(),
+            item.rate().abs(),
+            routes,
+        );
+    }
+
+    fn record_at(
+        &mut self,
+        tick: std::time::Instant,
+        wall_ms: i64,
+        live: bool,
+        fallback: f64,
+        routes: Option<&Counts>,
+    ) {
+        // Wall time is for the graph axis only. A restored or resumed run gets its own clock.
+        let now = wall_ms.max(self.samples.back().map_or(0, |s| s.0));
         let dt = self
-            .samples
-            .back()
-            .map_or(1., |s| ((now - s.0) as f64 / 1000.).max(0.001));
-        if dt < 0.75 && self.active && item.live.is_some() {
+            .baseline
+            .map_or(1., |t| tick.saturating_duration_since(t).as_secs_f64());
+        if live && dt < 0.75 {
             return;
         }
+        self.baseline = live.then_some(tick);
         let mut rates = Speeds::new();
         let mut next = std::collections::HashMap::new();
         if let Some((names, counts)) = routes {
@@ -1265,7 +1516,7 @@ impl FileGraph {
                 next.insert(name.clone(), bytes);
                 rates.insert(
                     name.clone(),
-                    if item.live.is_some() {
+                    if live {
                         delta as f64 / dt / 1048576.
                     } else {
                         0.
@@ -1273,16 +1524,16 @@ impl FileGraph {
                 );
             }
         }
-        let total = if item.live.is_none() {
+        let total = if !live {
             0.
         } else if rates.is_empty() {
-            item.rate().abs() / 1048576.
+            fallback / 1048576.
         } else {
             rates.values().sum()
         };
         self.previous = next;
         self.samples.push_back((now, total, rates));
-        self.active = item.live.is_some();
+        self.active = live;
         if self.samples.len() > 2048 {
             // Preserve endpoints and keep samples spread across the whole run.
             if let Some(index) = (1..self.samples.len() - 1)
@@ -1293,6 +1544,7 @@ impl FileGraph {
         }
     }
     pub(super) fn reset_counters(&mut self) {
+        self.baseline = Some(std::time::Instant::now());
         self.previous.clear();
         self.active = false;
     }
@@ -1716,7 +1968,7 @@ impl super::App {
 #[cfg(test)]
 impl super::App {
     pub(super) fn exercise_reconnect(&mut self, ctx: &egui::Context) {
-        for _ in 0..2 {
+        for cycle in 0..2 {
             self.poll(ctx);
             assert_eq!(self.items[0].resumable, Some(true));
             self.settings.combine_networks = true;
@@ -1742,8 +1994,26 @@ impl super::App {
                 !self.dashboard.rebinding.contains(&1),
                 "reserved range cancelled"
             );
+            if cycle == 0 {
+                self.reconcile_routes(Default::default(), true);
+            } else {
+                // Adapter names are unchanged but the old address is no longer routable.
+                self.dashboard.available.push(mdm_engine::net::Adapter {
+                    name: "Wi-Fi".into(),
+                    index: 7,
+                    v4: vec![[192, 0, 2, 1].into()],
+                    v6: vec![],
+                    local_only: vec![],
+                });
+                let old = mdm_engine::net::route_for("Wi-Fi", &self.dashboard.available);
+                self.dashboard.bindings.insert(1, vec![old]);
+                self.reconcile_routes(["Wi-Fi".to_string()].into(), true);
+                assert!(!self.dashboard.rebinding.contains(&1));
+                self.dashboard.available[0].v4[0] = [192, 0, 2, 2].into();
+                self.reconcile_routes(["Wi-Fi".to_string()].into(), true);
+                assert!(self.dashboard.rebinding.contains(&1));
+            }
             self.settings.adapter_budget_mib.remove("USB");
-            self.reconcile_routes(Default::default(), true);
             let start = std::time::Instant::now();
             while self.items[0].live.is_some() {
                 self.poll(ctx);
@@ -1763,4 +2033,59 @@ impl super::App {
             }
         }
     }
+}
+
+#[test]
+fn graph_clocks_restart_without_losing_totals() {
+    use std::time::{Duration, Instant};
+    let start = Instant::now();
+    let mut history = FileGraph::default();
+    let routes: Counts = (
+        vec!["USB".to_string()],
+        vec![AtomicU64::new(2 << 20)].into(),
+    );
+    history.baseline = Some(start);
+    history.record_at(
+        start + Duration::from_secs(1),
+        1000,
+        false,
+        0.,
+        Some(&routes),
+    );
+    for restored in [false, true] {
+        if restored {
+            history = serde_json::from_str(&serde_json::to_string(&history).unwrap()).unwrap();
+        }
+        history.reset_counters();
+        let resume = history.baseline.unwrap();
+        let wall = if restored { 120_000 } else { 60_000 };
+        routes.1[0].store(1 << 20, Ordering::Relaxed);
+        history.record_at(
+            resume + Duration::from_secs(1),
+            wall + 1000,
+            true,
+            0.,
+            Some(&routes),
+        );
+        assert_eq!(history.samples.back().unwrap().2["USB"], 1.);
+        routes.1[0].store(3 << 20, Ordering::Relaxed);
+        history.record_at(
+            resume + Duration::from_secs(2),
+            wall + 2000,
+            true,
+            0.,
+            Some(&routes),
+        );
+        assert_eq!(history.samples.back().unwrap().1, 2.);
+        history.record_at(
+            resume + Duration::from_secs(3),
+            wall + 3000,
+            false,
+            0.,
+            Some(&routes),
+        );
+        assert_eq!(history.samples.back().unwrap().1, 0.);
+    }
+    assert_eq!(history.samples.len(), 7);
+    assert_eq!(history.totals["USB"], 8 << 20);
 }

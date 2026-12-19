@@ -30,6 +30,8 @@ pub struct Faults {
     /// Ignore `Range` on every Nth request only (a CDN edge without range support); the file
     /// and its validators stay the same.
     pub no_range_every: Option<u64>,
+    /// Malformed 206 test responses: wrong-end or changed-etag.
+    pub range_fault: Option<String>,
     /// Answer with a small web page (a login wall) instead of the file.
     #[serde(deserialize_with = "flag_opt")]
     pub html: Option<bool>,
@@ -85,6 +87,10 @@ impl Faults {
             fail_first: over.fail_first.or(self.fail_first),
             no_range: over.no_range.or(self.no_range),
             no_range_every: over.no_range_every.or(self.no_range_every),
+            range_fault: over
+                .range_fault
+                .clone()
+                .or_else(|| self.range_fault.clone()),
             html: over.html.or(self.html),
             etag_change_every: over.etag_change_every.or(self.etag_change_every),
             etag: over.etag.clone().or(self.etag.clone()),

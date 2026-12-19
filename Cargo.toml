@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+exclude = ["vendor/hyper-util"]
 
 [workspace.package]
 version = "0.5.2"
@@ -188,6 +189,8 @@ debug = "line-tables-only"
 # window built hidden stays hidden after its first frame (a start with the session waits in the
 # notification area, #226); a monitor that has just gone away has no size instead of a panic (#335). craft-libs can take the same commits to share one egui again.
 [patch.crates-io]
+# Windows pre-connect hook for interface selection in reqwest.
+hyper-util = { path = "vendor/hyper-util" }
 # Use the upstream symbol reader with object 0.40 for RUSTSEC-2026-0344.
 wholesym = { path = "crates/wholesym-compat" }
 # Upstream fix for RUSTSEC-2026-0293 pending a published utp release.

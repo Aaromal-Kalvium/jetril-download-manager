@@ -9920,7 +9920,18 @@ fn live_package_pause() {
                 }
                 _ => None,
             })
-            .unwrap_or_else(|| panic!("missing {label}"));
+            .unwrap_or_else(|| {
+                panic!(
+                    "missing {label}, visible text: {:?}",
+                    out.shapes
+                        .iter()
+                        .filter_map(|s| match &s.shape {
+                            egui::Shape::Text(t) => Some(t.galley.text()),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                )
+            });
         let _ = frame(vec![egui::Event::PointerMoved(pos)]);
         for pressed in [true, false] {
             let _ = frame(vec![egui::Event::PointerButton {
@@ -9931,13 +9942,14 @@ fn live_package_pause() {
             }]);
         }
     };
-    click(&mut app, "Show 2 files");
+    click(&mut app, "+");
     click(&mut app, "Pause file");
     assert_eq!(app.items[0].status, Status::Stopped);
     assert!(app.items[1..].iter().all(|i| i.status == Status::Queued));
     click(&mut app, "Resume file");
-    assert_eq!(app.items[0].status, Status::Queued);
-    click(&mut app, "Hide files");
+    assert_eq!(app.items[0].status, Status::Downloading);
+    assert!(app.items[1..].iter().all(|i| i.status == Status::Queued));
+    click(&mut app, "−");
     app.start_queue(0);
     wait(&mut app, &|a| {
         a.items[..2].iter().all(|i| i.downloaded > 65536)

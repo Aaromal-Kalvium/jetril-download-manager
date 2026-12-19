@@ -2569,6 +2569,7 @@ impl App {
 
     /// Start or resume a download; `show` opens its progress dialog (IDM's default).
     fn start(&mut self, id: u64, show: bool) {
+        self.dashboard.requested.remove(&id);
         self.stopped_by_hand.remove(&id);
         let rt = self.rt.clone();
         let Some(item) = self.item(id) else { return };
@@ -2760,6 +2761,7 @@ impl App {
     /// The user's Stop (or Pause): it stays stopped, even in a queue that is running (#341).
     fn stop_by_hand(&mut self, id: u64) {
         self.stop(id);
+        self.dashboard.requested.remove(&id);
         self.stopped_by_hand.insert(id);
     }
 
@@ -2798,6 +2800,8 @@ impl App {
     /// too: a finished file, or the data so far (a torrent's files when its session runs).
     fn remove_download(&mut self, id: u64, files: bool) {
         if self.item(id).is_some_and(|i| i.live.is_none()) {
+            self.dashboard.requested.remove(&id);
+            self.stopped_by_hand.remove(&id);
             if let Some(spec) = self.item(id).and_then(|i| i.torrent.clone()) {
                 self.torrent_host.forget(&self.rt, &spec.hash, files);
             } else if files
@@ -4919,6 +4923,7 @@ impl App {
     fn stop_queue(&mut self, q: usize) {
         self.queues[q].running = false;
         for id in self.queues[q].items.clone() {
+            self.dashboard.requested.remove(&id);
             self.stop(id);
         }
     }
@@ -4935,7 +4940,11 @@ impl App {
     fn member_of(&self, i: &Item, now: Instant) -> Member {
         let id = i.id;
         match i.status {
-            Status::Stopped if self.stopped_by_hand.contains(&id) => Member::Held,
+            Status::Stopped | Status::Queued | Status::Error
+                if self.stopped_by_hand.contains(&id) =>
+            {
+                Member::Held
+            }
             Status::Queued | Status::Stopped => Member::Waiting,
             Status::Downloading => Member::Running,
             Status::Complete => Member::Complete,
@@ -4943,6 +4952,81 @@ impl App {
                 let long_ago = now.checked_sub(queue::RETRY_DELAY).unwrap_or(now);
                 let (at, tries) = self.failures.get(&id).copied().unwrap_or((long_ago, 0));
                 Member::Failed { at, tries }
+            }
+        }
+    }
+
+    // Request only the chosen downloads. A stopped queue stays stopped for every other file.
+    fn control_files(&mut self, ids: &[u64], resume: bool) {
+        let ids: std::collections::HashSet<_> = ids.iter().copied().collect();
+        for item in &mut self.items {
+            let id = item.id;
+            if !ids.contains(&id) || item.status == Status::Complete {
+                continue;
+            }
+            if resume {
+                if !item.can_start() {
+                    continue;
+                }
+                self.stopped_by_hand.remove(&id);
+                self.failures.remove(&id);
+                item.status = Status::Queued;
+                self.dashboard.requested.insert(id);
+            } else {
+                self.stopped_by_hand.insert(id);
+                self.dashboard.requested.remove(&id);
+                self.dashboard.rebinding.remove(&id);
+                if let Some(live) = &item.live {
+                    live.dl.cancel();
+                } else if item.status == Status::Queued {
+                    item.status = Status::Stopped;
+                }
+            }
+        }
+        if !resume {
+            self.quota.held.retain(|id| !ids.contains(id));
+        }
+        self.dirty = true;
+    }
+
+    // Standalone downloads can also be selected. Give them the main queue's concurrency cap.
+    fn start_requested(&mut self, now: Instant) {
+        if self.dashboard.requested.is_empty() || (self.settings.limits_on && self.quota.blocked) {
+            return;
+        }
+        let members = self.members(now);
+        self.dashboard
+            .requested
+            .retain(|id| matches!(members.get(id), Some(Member::Waiting)));
+        let mut left = self.dashboard.requested.clone();
+        left.extend(self.items.iter().filter(|i| i.live.is_some()).map(|i| i.id));
+        for q in &self.queues {
+            for id in &q.items {
+                left.remove(id);
+            }
+        }
+        let mut starts = Vec::new();
+        for (index, q) in self.queues.iter().enumerate() {
+            let mut scoped = q.clone();
+            if index == 0 {
+                scoped.items.extend(left.iter().copied());
+            }
+            starts.extend(queue::to_start(
+                &scoped,
+                |id| {
+                    let m = member_in(&members, id);
+                    if m == Member::Running || self.dashboard.requested.contains(&id) {
+                        m
+                    } else {
+                        Member::Held
+                    }
+                },
+                now,
+            ));
+        }
+        for id in starts {
+            if self.dashboard.requested.contains(&id) {
+                self.start(id, false);
             }
         }
     }
@@ -4986,6 +5070,7 @@ impl App {
                 self.queue_done(q);
             }
         }
+        self.start_requested(now);
         // The next wake follows the schedules (set again when they change), and a queue that
         // wakes the computer keeps it awake while it runs (#142).
         self.wake.sync(&self.queues);
@@ -7810,7 +7895,9 @@ impl App {
         self.dirty = true;
         // Start runs the main queue (its files at once, as Options → Queue sets).
         if start && !added.is_empty() {
-            self.start_queue(0);
+            // Importing another batch must not release a package paused by hand.
+            self.queues[0].running = true;
+            self.tick_queues();
         }
     }
 
@@ -9503,6 +9590,33 @@ fn batch_crash_restart() {
             );
         }
         assert_eq!(ids.len(), 400);
+        if phase == "verify" {
+            let first = app.items[0].package.as_ref().unwrap().id;
+            let group: Vec<_> = app
+                .items
+                .iter()
+                .filter(|i| i.package.as_ref().unwrap().id == first)
+                .map(|i| i.id)
+                .collect();
+            assert_eq!(group.len(), 200);
+            app.control_files(&group, false);
+            let now = Instant::now();
+            let members = app.members(now);
+            assert!(
+                group
+                    .iter()
+                    .all(|id| member_in(&members, *id) == Member::Held)
+            );
+            let next = queue::to_start(&app.queues[0], |id| member_in(&members, id), now);
+            assert!(!next.is_empty() && next.iter().all(|id| !group.contains(id)));
+            app.control_files(&group[..1], true);
+            let members = app.members(now);
+            assert_eq!(member_in(&members, group[0]), Member::Waiting);
+            assert_eq!(member_in(&members, group[1]), Member::Held);
+            app.control_files(&group, true);
+            assert_eq!(app.dashboard.requested.len(), 200);
+            assert!(!app.queues[0].running);
+        }
         assert_eq!(app.queues[0].items.len(), 400);
         for id in &app.queues[0].items {
             assert!(ids.remove(id));

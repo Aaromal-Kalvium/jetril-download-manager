@@ -451,6 +451,8 @@ pub(super) struct Dashboard {
     pub(super) bindings: std::collections::HashMap<u64, Vec<mdm_engine::Route>>,
     route_check: Option<std::time::Instant>,
     notice: String,
+    pub(super) requested: std::collections::BTreeSet<u64>,
+    expanded: std::collections::BTreeSet<u64>,
     marked: std::collections::BTreeSet<u64>,
     removing: Vec<u64>,
     pub advanced: bool,
@@ -883,6 +885,224 @@ fn card(selected: bool) -> Frame {
             if selected { accent() } else { rule() },
         ))
 }
+// Retain the first appearance and the original file order, even for interleaved packages.
+fn package_rows<'a>(items: &[&'a Item]) -> Vec<Vec<&'a Item>> {
+    let mut rows: Vec<Vec<&Item>> = Vec::new();
+    let mut positions = std::collections::HashMap::new();
+    for &item in items {
+        let index = item.package.as_ref().map_or(rows.len(), |tag| {
+            *positions.entry(tag.id).or_insert(rows.len())
+        });
+        if index == rows.len() {
+            rows.push(Vec::new());
+        }
+        rows[index].push(item);
+    }
+    rows
+}
+
+#[test]
+fn packages_preserve_order_and_identity() {
+    let files: Vec<_> = [Some(9), None, Some(7), Some(9), Some(7), None]
+        .into_iter()
+        .enumerate()
+        .map(|(id, p)| {
+            let mut item = Item::new(
+                id as u64,
+                "https://example.org/file".parse().unwrap(),
+                "file".into(),
+                Category::of("file"),
+            );
+            item.package = p.map(|id| model::PackageTag {
+                id,
+                name: "Same name".into(),
+                ..Default::default()
+            });
+            item
+        })
+        .collect();
+    let rows = package_rows(&files.iter().collect::<Vec<_>>());
+    assert_eq!(
+        rows.iter()
+            .map(|r| r.iter().map(|i| i.id).collect::<Vec<_>>())
+            .collect::<Vec<_>>(),
+        vec![vec![0, 3], vec![1], vec![2, 4], vec![5]]
+    );
+}
+
+type TransferAction = Option<(Vec<u64>, bool)>;
+
+impl Dashboard {
+    fn package_header(
+        &mut self,
+        ui: &mut Ui,
+        files: &[&Item],
+        action: &mut TransferAction,
+        filtered: bool,
+    ) -> bool {
+        let tag = files[0].package.as_ref().unwrap();
+        let count = files.len();
+        let done = files
+            .iter()
+            .filter(|i| i.status == Status::Complete)
+            .count();
+        let errors = files.iter().filter(|i| i.status == Status::Error).count();
+        let active = files.iter().filter(|i| i.live.is_some()).count();
+        let downloaded = files
+            .iter()
+            .fold(0u64, |a, i| a.saturating_add(i.downloaded));
+        let total = files.iter().try_fold(0u64, |n, i| n.checked_add(i.size?));
+        let rate = files.iter().map(|i| i.rate()).sum::<f64>();
+        let marked = files.iter().filter(|i| self.marked.contains(&i.id)).count();
+        let mut open = self.expanded.contains(&tag.id);
+        let name = if tag.name.trim().is_empty() {
+            &files[0].file_name
+        } else {
+            &tag.name
+        };
+        Frame::new()
+            .fill(tone(0x20242b, 0xeff3f9))
+            .corner_radius(6)
+            .inner_margin(10)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let partial = marked > 0 && marked < count;
+                    let mut all = marked == count;
+                    if ui
+                        .add(egui::Checkbox::new(&mut all, "").indeterminate(partial))
+                        .on_hover_text("Select files in this package")
+                        .changed()
+                    {
+                        for i in files {
+                            if all {
+                                self.marked.insert(i.id);
+                            } else {
+                                self.marked.remove(&i.id);
+                            }
+                        }
+                    }
+                    if ui
+                        .button(if open { "−" } else { "+" })
+                        .on_hover_text("Show or hide files")
+                        .clicked()
+                    {
+                        open = !open;
+                    }
+                    if ui
+                        .add(
+                            egui::Label::new(RichText::new(name).font(font("Heading", 15.)))
+                                .truncate()
+                                .sense(egui::Sense::click()),
+                        )
+                        .on_hover_text(name)
+                        .clicked()
+                    {
+                        open = !open;
+                    }
+                });
+                let mut summary = format!("{done} / {count} complete");
+                if filtered {
+                    summary.push_str(" (filtered)");
+                }
+                if active > 0 {
+                    summary.push_str(&format!(
+                        "   {active} active   {}/s",
+                        model::size(rate as u64)
+                    ));
+                }
+                let paused = files.iter().filter(|i| i.status == Status::Stopped).count();
+                if paused > 0 {
+                    summary.push_str(&format!("   {paused} paused"));
+                }
+                let queued = files.iter().filter(|i| i.status == Status::Queued).count();
+                if queued > 0 {
+                    summary.push_str(&format!("   {queued} queued"));
+                }
+                if errors > 0 {
+                    summary.push_str(&format!("   {errors} failed"));
+                }
+                minor(ui, summary);
+                if let Some(size) = total.filter(|n| *n > 0) {
+                    let pct = (downloaded as f32 / size as f32).min(1.);
+                    let (bar, _) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), 6.),
+                        egui::Sense::hover(),
+                    );
+                    ui.painter().rect_filled(bar, 3, rule());
+                    let mut filled = bar;
+                    filled.max.x = bar.left() + bar.width() * pct;
+                    ui.painter().rect_filled(filled, 3, lane_color(0));
+                    minor(
+                        ui,
+                        format!(
+                            "{} / {}    {:.1}%",
+                            model::size(downloaded),
+                            model::size(size),
+                            pct * 100.
+                        ),
+                    );
+                } else if downloaded > 0 {
+                    minor(ui, format!("{} received", model::size(downloaded)));
+                }
+                let can_pause = active > 0 || files.iter().any(|i| i.status == Status::Queued);
+                let can_resume = files
+                    .iter()
+                    .any(|i| i.can_start() && i.status != Status::Complete);
+                ui.horizontal_wrapped(|ui| {
+                    let mut control = |resume, label: &str| {
+                        if ui.button(label).clicked() {
+                            *action = Some((files.iter().map(|i| i.id).collect(), resume));
+                        }
+                    };
+                    if can_pause {
+                        control(
+                            false,
+                            if filtered {
+                                "Pause shown"
+                            } else {
+                                "Pause package"
+                            },
+                        );
+                    }
+                    if can_resume
+                        && (active == 0
+                            || files
+                                .iter()
+                                .any(|i| matches!(i.status, Status::Stopped | Status::Error)))
+                    {
+                        control(
+                            true,
+                            if filtered {
+                                "Resume shown"
+                            } else if !can_pause || downloaded > 0 {
+                                "Resume package"
+                            } else {
+                                "Start package"
+                            },
+                        );
+                    }
+                    if ui
+                        .link(if open {
+                            "Hide files".to_owned()
+                        } else {
+                            format!("Show {count} files")
+                        })
+                        .clicked()
+                    {
+                        open = !open;
+                    }
+                });
+            });
+        if open {
+            self.expanded.insert(tag.id);
+        } else {
+            self.expanded.remove(&tag.id);
+        }
+        open
+    }
+}
+
 impl App {
     pub(super) fn budget_hit(&self, name: &str) -> bool {
         if self.settings.period(name) == 1 || self.settings.period(name) == 2 {
@@ -1057,6 +1277,7 @@ impl App {
         }
         ctx.request_repaint_after(std::time::Duration::from_secs(3));
         ui.spacing_mut().item_spacing = egui::vec2(9.0, 10.0);
+        let mut transfer: TransferAction = None;
         let mut command = None;
         let mut detail = None;
         let mut bonding = false;
@@ -1324,14 +1545,11 @@ impl App {
                         .on_disabled_hover_text("Queue a download to start it")
                         .clicked()
                     {
-                        command = Some((
-                            if running {
-                                Cmd::StopAll
-                            } else {
-                                Cmd::StartQueue(0)
-                            },
-                            None,
-                        ));
+                        if running {
+                            transfer = Some((self.items.iter().map(|i| i.id).collect(), false));
+                        } else {
+                            command = Some((Cmd::StartQueue(0), None));
+                        }
                     }
                 });
             });
@@ -1377,15 +1595,14 @@ impl App {
                 };
                 visible
                     && (search.is_empty()
+                        || i.package
+                            .as_ref()
+                            .is_some_and(|p| p.name.to_lowercase().contains(&search))
                         || i.file_name.to_lowercase().contains(&search)
                         || i.url.host_str().unwrap_or("").contains(&search))
             })
             .collect();
-        let eligible: std::collections::BTreeSet<_> = items
-            .iter()
-            .filter(|i| i.live.is_none())
-            .map(|i| i.id)
-            .collect();
+        let eligible: std::collections::BTreeSet<_> = items.iter().map(|i| i.id).collect();
         self.dashboard.restrict_marks(&eligible);
         if !inspector_only && !items.is_empty() {
             ui.horizontal_wrapped(|ui| {
@@ -1408,7 +1625,21 @@ impl App {
                     if ui.button("Clear selection").clicked() {
                         self.dashboard.marked.clear();
                     }
-                    if ui.button(format!("Remove selected ({count})")).clicked() {
+                    let selected = || self.dashboard.marked.iter().copied().collect::<Vec<_>>();
+                    if ui.button(format!("Pause ({count})")).clicked() {
+                        transfer = Some((selected(), false));
+                    }
+                    if ui.button("Resume").clicked() {
+                        transfer = Some((selected(), true));
+                    }
+                    let inactive = items
+                        .iter()
+                        .all(|i| !self.dashboard.marked.contains(&i.id) || i.live.is_none());
+                    if ui
+                        .add_enabled(inactive, egui::Button::new("Remove"))
+                        .on_disabled_hover_text("Pause selected files before removing them")
+                        .clicked()
+                    {
                         self.dashboard.removing = self.dashboard.marked.iter().copied().collect();
                     }
                 }
@@ -1473,13 +1704,21 @@ impl App {
                     if self.items.is_empty(){self.dashboard.paste_links(&crate::clipboard_text().unwrap_or_default());}
                     else{self.dashboard.filter=0;self.dashboard.search.clear();}
                 }
-                    for i in &items {
+                    for group in package_rows(&items) {
+                        if group.len()>1 {
+                            let filtered=self.dashboard.filter!=0 || !search.is_empty();
+                            let open=ui.push_id(("package",group[0].id),|ui|self.dashboard.package_header(ui,&group,&mut transfer,filtered)).inner;
+                            if !open {continue;}
+                        }
+                        let nested=group.len()>1;
+                        for i in group {
                         ui.push_id(i.id, |ui| {
+                            let row=|ui:&mut Ui| {
                             Frame::new().fill(if Some(i.id)==focus {tone(0x1e2636,0xf0f5ff)}else{canvas()}).corner_radius(6).inner_margin(9).show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.horizontal(|ui|{
                                 let mut marked=self.dashboard.marked.contains(&i.id);
-                                if ui.add_enabled(i.live.is_none(),egui::Checkbox::new(&mut marked,"")).on_hover_text("Select for removal").on_disabled_hover_text("Pause to select for removal").changed(){
+                                if ui.add(egui::Checkbox::new(&mut marked,"")).on_hover_text("Select file").changed(){
                                     if marked {self.dashboard.marked.insert(i.id);}else{self.dashboard.marked.remove(&i.id);}
                                 }
                                 if ui
@@ -1580,7 +1819,10 @@ impl App {
                                 });
                                 }
                             });
+                            };
+                            if nested {ui.indent(("part",i.id),row);}else{let mut row=row;row(ui);}
                         });
+                        }
                     }
             });
         }
@@ -1722,7 +1964,9 @@ impl App {
                 });
         }
         if !self.dashboard.removing.is_empty() {
-            self.dashboard.removing.retain(|id| eligible.contains(id));
+            self.dashboard.removing.retain(|id| {
+                eligible.contains(id) && items.iter().any(|i| i.id == *id && i.live.is_none())
+            });
             let mut confirm = false;
             let mut cancel = false;
             let modal = egui::Modal::new(egui::Id::new("remove-dashboard"))
@@ -1866,6 +2110,10 @@ impl App {
             } else if cancel || modal.should_close() {
                 self.dashboard.adding = false;
             }
+        }
+        if let Some((ids, resume)) = transfer {
+            self.control_files(&ids, resume);
+            self.tick_queues();
         }
         if let Some(id) = focus {
             self.selection.set(id);

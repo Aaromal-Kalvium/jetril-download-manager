@@ -29,7 +29,7 @@ fn main() {
             .set("ProductName", "Jetril")
             .set("FileDescription", "Jetril Download Manager")
             .set("CompanyName", "Jetril contributors")
-            .set("ProductVersion", "0.5.2 Preview 19")
+            .set("ProductVersion", "0.5.2 Preview 20")
             .set(
                 "LegalCopyright",
                 "Copyright (C) 2026 Ahmed Nefzaoui. GPL-3.0-or-later.",

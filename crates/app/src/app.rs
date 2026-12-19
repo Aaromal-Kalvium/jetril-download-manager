@@ -4913,10 +4913,8 @@ impl App {
         if !self.queues[q].running {
             self.sound(2);
         }
+        // Starting another batch must not release user pauses in the same queue.
         self.queues[q].running = true;
-        for id in &self.queues[q].items {
-            self.stopped_by_hand.remove(id);
-        }
         self.tick_queues();
     }
 
@@ -9803,5 +9801,168 @@ fn live_limits_restart() {
                 .unwrap()
                 .success()
         );
+    }
+}
+
+#[test]
+fn live_package_pause() {
+    use mdm_labserver::{Config, Faults, LabServer, content};
+    use std::time::{Duration, Instant};
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    if std::env::var_os("JETRIL_PACKAGE_TEST").is_none() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("data");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("package-test"), b"").unwrap();
+        let exe = temp.path().join("PackageTest.exe");
+        std::fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+        assert!(
+            std::process::Command::new(exe)
+                .args(["--exact", "app::live_package_pause", "--nocapture"])
+                .env("JETRIL_PACKAGE_TEST", "1")
+                .env("MDM_OFFSCREEN", "1")
+                .env("MDM_DATA_DIR", dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+        return;
+    }
+    let dir = mdm_ipc::portable_dir().unwrap();
+    assert_eq!(mdm_ipc::data_dir().unwrap(), dir);
+    assert!(dir.join("package-test").exists());
+    let server = rt
+        .block_on(LabServer::start(Config {
+            faults: Faults::parse("rate=1M").unwrap(),
+            ..Default::default()
+        }))
+        .unwrap();
+    let ctx = egui::Context::default();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut app = App::new(
+        &ctx,
+        rt.handle().clone(),
+        rx,
+        ipc::Sink::new(tx, std::sync::Arc::new(|| {})),
+        store::load(),
+        crate::Start::Shown,
+    );
+    crate::theme::interface_fonts(&ctx);
+    app.settings.combine_networks = false;
+    app.settings.max_connections = 1;
+    app.settings.proxy_mode = 0;
+    app.queues[0].files_at_once = 2;
+    for id in 1..=4 {
+        let name = format!("part{id}.bin");
+        let mut file = Item::new(
+            id,
+            server
+                .url(&format!("/gen/4M/{name}?seed=23"))
+                .parse()
+                .unwrap(),
+            dir.join(&name),
+            Category::of(&name),
+        );
+        file.package = Some(model::PackageTag {
+            id: 1 + (id - 1) % 2,
+            name: "Same name".into(),
+            ..Default::default()
+        });
+        file.status = Status::Queued;
+        app.items.push(file);
+        app.queues[0].items.push(id);
+    }
+    app.next_id = 5;
+    let wait = |app: &mut App, condition: &dyn Fn(&App) -> bool| {
+        let start = Instant::now();
+        loop {
+            app.poll(&ctx);
+            assert!(app.items.iter().filter(|i| i.live.is_some()).count() <= 2);
+            if condition(app) {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(25),
+                "{:?}",
+                app.items
+                    .iter()
+                    .map(|i| (&i.status, i.downloaded, &i.error))
+                    .collect::<Vec<_>>()
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    };
+    // Drive the visible button through egui, including hit testing and dispatch.
+    let click = |app: &mut App, label: &str| {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400., 1100.));
+        let mut frame = |events| {
+            ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.jetril_home(ui, screen),
+            )
+        };
+        let _ = frame(vec![]);
+        let out = frame(vec![]);
+        let pos = out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == label => {
+                    Some(t.pos + t.galley.size() * 0.5)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing {label}"));
+        let _ = frame(vec![egui::Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            let _ = frame(vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            }]);
+        }
+    };
+    click(&mut app, "Show 2 files");
+    click(&mut app, "Pause file");
+    assert_eq!(app.items[0].status, Status::Stopped);
+    assert!(app.items[1..].iter().all(|i| i.status == Status::Queued));
+    click(&mut app, "Resume file");
+    assert_eq!(app.items[0].status, Status::Queued);
+    click(&mut app, "Hide files");
+    app.start_queue(0);
+    wait(&mut app, &|a| {
+        a.items[..2].iter().all(|i| i.downloaded > 65536)
+    });
+    click(&mut app, "Pause package");
+    assert!(app.stopped_by_hand.contains(&1) && app.stopped_by_hand.contains(&3));
+    wait(&mut app, &|a| a.items[0].live.is_none());
+    let paused = app.items[0].downloaded;
+    let before = app.items[1].downloaded;
+    app.start_queue(0);
+    wait(&mut app, &|a| a.items[1].downloaded > before + 262144);
+    assert_eq!(app.items[0].downloaded, paused);
+    assert!(app.items[0].live.is_none() && app.items[2].live.is_none());
+    assert!(app.items[1].live.is_some() && app.items[3].live.is_some());
+    eprintln!(
+        "Paused package stayed at {paused} bytes, unrelated file advanced from {before} to {}",
+        app.items[1].downloaded
+    );
+    click(&mut app, "Resume package");
+    wait(&mut app, &|a| {
+        a.items.iter().all(|i| i.status == Status::Complete)
+    });
+    let mut want = vec![0; 4 << 20];
+    content::fill(23, 0, &mut want);
+    for file in &app.items {
+        assert!(std::fs::read(&file.dest).unwrap() == want);
     }
 }

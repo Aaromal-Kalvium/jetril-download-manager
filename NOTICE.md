@@ -1,6 +1,6 @@
 # Changes and licensing
 
-Jetril Preview 19 is a modified version of Mister Download Manager by Ahmed Nefzaoui and contributors. The inherited Cargo workspace identifies version 0.5.2. The starting directory had no Git history, so an exact upstream commit and a complete historical patch list have not been verified.
+Jetril Preview 20 is a modified version of Mister Download Manager by Ahmed Nefzaoui and contributors. The inherited Cargo workspace identifies version 0.5.2. The starting directory had no Git history, so an exact upstream commit and a complete historical patch list have not been verified.
 
 Jetril modifications during December 2026 include the dashboard and fonts, link collection and selection, encrypted review recovery, range scheduling across local interfaces, retry timing, usage accounting, progress history, settings and Windows update verification. On 14 December 2026 the source package added fork documentation, publishing safeguards and a dependency inventory. On 19 December 2026 the Windows interface gained grouped transfers, revised Settings navigation and shared dialog styling. Upstream source and third-party rights remain with their respective holders.
 

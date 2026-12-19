@@ -1537,16 +1537,40 @@ impl App {
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let running = counts[1] > 0;
+                    let resume_all = !running
+                        && counts[2] > 0
+                        && self
+                            .items
+                            .iter()
+                            .filter(|i| matches!(i.status, Status::Queued | Status::Stopped))
+                            .all(|i| self.stopped_by_hand.contains(&i.id));
                     if ui
                         .add_enabled(
                             running || counts[2] > 0,
-                            egui::Button::new(if running { "Pause all" } else { "Start queue" }),
+                            egui::Button::new(if running {
+                                "Pause all"
+                            } else if resume_all {
+                                "Resume all"
+                            } else {
+                                "Start queue"
+                            }),
                         )
                         .on_disabled_hover_text("Queue a download to start it")
                         .clicked()
                     {
                         if running {
                             transfer = Some((self.items.iter().map(|i| i.id).collect(), false));
+                        } else if resume_all {
+                            transfer = Some((
+                                self.items
+                                    .iter()
+                                    .filter(|i| {
+                                        matches!(i.status, Status::Stopped | Status::Queued)
+                                    })
+                                    .map(|i| i.id)
+                                    .collect(),
+                                true,
+                            ));
                         } else {
                             command = Some((Cmd::StartQueue(0), None));
                         }
@@ -1785,6 +1809,12 @@ impl App {
                                         ui.label("The site refused access. Check the link on the source site or refresh it here.");
                                     }
                                 }
+                                if nested && matches!(i.status, Status::Downloading | Status::Queued | Status::Stopped) {
+                                    let resume = i.status == Status::Stopped;
+                                    if ui.small_button(if resume { "Resume file" } else { "Pause file" }).clicked() {
+                                        transfer = Some((vec![i.id], resume));
+                                    }
+                                }
                                 if Some(i.id)==focus {
                                 ui.horizontal_wrapped(|ui| {
                                     let mut act = |label: &str, cmd| {
@@ -1793,9 +1823,9 @@ impl App {
                                             command = Some((cmd, focus));
                                         }
                                     };
-                                    if i.live.is_some() {
+                                    if !nested && i.live.is_some() {
                                         act("Pause", Cmd::Stop);
-                                    } else if i.can_start() {
+                                    } else if (!nested || i.status == Status::Error) && i.can_start() {
                                         act(
                                             if i.status == Status::Error {
                                                 "Retry"

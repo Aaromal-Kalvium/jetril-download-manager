@@ -1281,7 +1281,7 @@ impl App {
         let mut command = None;
         let mut detail = None;
         let mut bonding = false;
-        let search_id = egui::Id::new("dashboard-search");
+        let search_id = egui::Id::unique("dashboard-search");
         if !self.dashboard.adding
             && self.dashboard.removing.is_empty()
             && !ui.memory(|m| m.has_focus(search_id))
@@ -1969,7 +1969,7 @@ impl App {
             });
             let mut confirm = false;
             let mut cancel = false;
-            let modal = egui::Modal::new(egui::Id::new("remove-dashboard"))
+            let modal = egui::Modal::new(egui::Id::unique("remove-dashboard"))
                 .frame(card(false))
                 .show(&ctx, |ui| {
                     skin(ui);
@@ -1995,7 +1995,7 @@ impl App {
         if self.dashboard.adding {
             let mut accept = false;
             let mut cancel = false;
-            let modal = egui::Modal::new(egui::Id::new("jetril-add"))
+            let modal = egui::Modal::new(egui::Id::unique("jetril-add"))
                 .frame(card(false))
                 .show(&ctx, |ui| {
                     skin(ui);
@@ -2344,8 +2344,11 @@ impl FileGraph {
         };
         ui.spacing_mut().item_spacing = egui::vec2(10., 10.);
         ui.style_mut().override_font_id = Some(font("Body", 14.));
-        ui.label(RichText::new("File progress").font(font("Heading", 22.)));
-        ui.label(heading(&i.file_name));
+        ui.add(egui::Label::new(RichText::new(&i.file_name).font(font("Heading", 21.))).truncate())
+            .on_hover_text(&i.file_name);
+        if let Some(package) = &i.package {
+            minor(ui, format!("Package   {}", package.name));
+        }
         ui.horizontal_wrapped(|ui| {
             ui.label(format!(
                 "{} / {}",
@@ -2386,21 +2389,22 @@ impl FileGraph {
                     let name = &self.names[n - 1];
                     (name.as_str(), rates.get(name).copied().unwrap_or_default())
                 };
-                card(false).show(ui, |ui| {
-                    ui.vertical(|ui| {
-                        ui.colored_label(lane_color(n), name);
-                        if let Some(bytes) = self.totals.get(name) {
-                            ui.small(model::size(*bytes));
-                        }
-                        ui.label(RichText::new(format!("{v:.2} MiB/s")).font(font("Numbers", 16.)));
-                    })
+                ui.vertical(|ui| {
+                    ui.colored_label(lane_color(n), name);
+                    if let Some(bytes) = self.totals.get(name) {
+                        ui.small(model::size(*bytes));
+                    }
+                    ui.label(
+                        RichText::new(format!("{v:.2} MiB/s"))
+                            .font(font("Numbers", if n == 0 { 20. } else { 16. })),
+                    );
                 });
             }
         });
         card(false).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(heading("Throughput history"));
-            ui.small("MiB/s · Full transfer · sampled · Hover for readings");
+            minor(ui, "Hover over the graph to see speeds in MiB/s.");
             self.plot(ui);
         });
         card(false).show(ui, |ui| {
@@ -2416,7 +2420,8 @@ impl FileGraph {
                     None => "Unknown",
                 }
             ));
-            ui.label(format!("Save path   {}", i.dest.display()));
+            ui.add(egui::Label::new(format!("Saved to   {}", i.dest.display())).truncate())
+                .on_hover_text(i.dest.display().to_string());
         });
         action
     }
@@ -2602,7 +2607,7 @@ fn compact_review_footer_fits() {
                     ..Default::default()
                 },
                 |_| {
-                    rect = egui::Modal::new(egui::Id::new("test-add"))
+                    rect = egui::Modal::new(egui::Id::unique("test-add"))
                         .frame(card(false))
                         .show(&ctx, |ui| {
                             add_layout(ui, screen.size(), |ui| {

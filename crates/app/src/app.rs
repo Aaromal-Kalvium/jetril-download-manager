@@ -6708,16 +6708,33 @@ impl App {
             self.jetril_home(ui, full);
             return;
         }
+        let colors = crate::theme::colors();
+        let strip = egui::Rect::from_min_size(full.min, egui::vec2(full.width(), 42.));
+        ui.painter().rect_filled(strip, 0, colors.window);
+        ui.painter().hline(
+            strip.x_range(),
+            strip.bottom() - 1.,
+            egui::Stroke::new(1., colors.group_line),
+        );
+        if full.width() > 390. {
+            ui.painter().text(
+                strip.left_center() + egui::vec2(177., 0.),
+                egui::Align2::LEFT_CENTER,
+                "Advanced view",
+                egui::FontId::new(16., egui::FontFamily::Name("Heading".into())),
+                colors.text,
+            );
+        }
         if ui
             .put(
-                egui::Rect::from_min_size(full.min, egui::vec2(150.0, 25.0)),
-                egui::Button::new("Back to Jetril"),
+                egui::Rect::from_min_size(full.min + egui::vec2(10., 7.), egui::vec2(150.0, 27.0)),
+                egui::Button::new("Back to downloads"),
             )
             .clicked()
         {
             self.dashboard.advanced = false;
         }
-        full.min.y += 28.0;
+        full.min.y += 42.0;
         let o = full.min;
         let (w, h) = (full.width(), full.height());
         let mut chosen: Option<(Cmd, Option<u64>)> = None;

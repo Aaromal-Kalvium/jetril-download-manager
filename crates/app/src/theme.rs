@@ -52,6 +52,10 @@ pub fn colors() -> &'static Palette {
     if theme.id != CLASSIC.id {
         return theme.palette(dark());
     }
+    desktop_palette(dark())
+}
+
+fn desktop_palette(dark: bool) -> &'static Palette {
     // Share Jetril's surface and interaction colors across native utility windows.
     static COLORS: std::sync::LazyLock<[Palette; 2]> = std::sync::LazyLock::new(|| {
         [false, true].map(|dark| {
@@ -94,12 +98,27 @@ pub fn colors() -> &'static Palette {
             c.button_accent_text_pressed = egui::Color32::WHITE;
             c.progress_bar = color(0x779fff, 0x235bdd);
             c.progress_track = c.group_line;
+            c.egui_window = c.window;
+            c.egui_window_border = c.group_line;
+            c.egui_extreme = c.field;
+            c.egui_text = c.text;
+            c.egui_widget_border = c.button_border;
+            c.field_bottom = c.field_border;
+            c.field_disabled = c.window;
+            c.field_disabled_border = c.group_line;
+            c.text_disabled = color(0x9399a7, 0x687181);
+            c.button_disabled = c.window;
+            c.button_disabled_border = c.group_line;
+            c.success = color(0x82d9b5, 0x006944);
+            c.check_on = c.button_accent;
+            c.check_on_hot = c.button_accent_hot;
+            c.check_mark = egui::Color32::WHITE;
             c.egui_widget = c.button;
             c.egui_panel = c.window;
             c
         })
     });
-    &COLORS[dark() as usize]
+    &COLORS[dark as usize]
 }
 
 /// The active theme's sizes.
@@ -141,7 +160,7 @@ pub fn select(id: &str, ctx: &egui::Context) -> Vec<String> {
     if id == "native" {
         let system = crate::native::system(ctx);
         *NATIVE_SEEN.lock().unwrap_or_else(|e| e.into_inner()) = Some(system);
-        set(crate::native::theme(&system));
+        set(desktop_native(&system));
         return Vec::new();
     }
     match load(&id) {
@@ -221,7 +240,7 @@ pub fn follow_system(ctx: &egui::Context) -> bool {
     }
     *seen = Some(system);
     drop(seen);
-    set(crate::native::theme(&system));
+    set(desktop_native(&system));
     true
 }
 
@@ -1221,5 +1240,40 @@ mod glyph_tests {
             "marks without a glyph:\n{}",
             report.join("\n")
         );
+    }
+}
+
+/// The default desktop layout leaves independently installed theme controls intact.
+pub fn jetril() -> bool {
+    let t = current();
+    t.id == CLASSIC.id
+        || (t.id == "native"
+            && t.dark.window == desktop_palette(true).window
+            && t.light.window == desktop_palette(false).window)
+}
+
+fn desktop_native(system: &crate::native::System) -> Theme {
+    let mut theme = crate::native::theme(system);
+    if !system.more_contrast && system.high_contrast.is_none() {
+        theme.light = *desktop_palette(false);
+        theme.dark = *desktop_palette(true);
+    }
+    theme
+}
+
+#[test]
+fn desktop_respects_high_contrast() {
+    for more_contrast in [true, false] {
+        let sys = crate::native::System {
+            accent: None,
+            high_contrast: None,
+            more_contrast,
+        };
+        let expected = if more_contrast {
+            crate::native::theme(&sys).dark.window
+        } else {
+            desktop_palette(true).window
+        };
+        assert_eq!(desktop_native(&sys).dark.window, expected);
     }
 }

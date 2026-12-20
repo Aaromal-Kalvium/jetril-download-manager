@@ -148,6 +148,20 @@ pub struct Link {
 }
 
 impl Link {
+    fn replace_address(&mut self, url: Url) {
+        self.found = Imported {
+            url: url.to_string(),
+            private: self.found.private,
+            ..Default::default()
+        };
+        self.url = url;
+        self.size = None;
+        self.check = None;
+        self.browser_return = None;
+        self.state = LinkState::Unchecked;
+        self.on = false;
+    }
+
     // Start, Add to queue and review recovery must always agree on the same set.
     fn will_queue(&self, checks: bool, hide_pages: bool) -> bool {
         self.on
@@ -238,6 +252,66 @@ pub fn batch_name(prefix: &str, name: &str, host: &str) -> String {
 }
 
 impl Grabber {
+    // Match by filename, never by position. Repeated names on either side are ambiguous.
+    fn paste_matches(&mut self, text: &str) -> String {
+        use std::collections::{HashMap, HashSet};
+        if !self.check_enabled {
+            return "Enable link checks before matching files.".into();
+        }
+        let mut targets = HashMap::new();
+        let mut seen = HashSet::new();
+        for (i, l) in self.links.iter().enumerate() {
+            seen.insert(address_key(&l.url));
+            let key = match_name(&l.url, &l.name);
+            targets
+                .entry(key)
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(i));
+        }
+        let mut candidates = HashMap::new();
+        let mut total = 0;
+        for line in text.lines().map(str::trim).filter(|s| !s.is_empty()) {
+            total += 1;
+            if total > 5000 {
+                return "Paste up to 5,000 file links at once.".into();
+            }
+            if line.len() > 16384 || line.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                continue;
+            }
+            let Some(url) = Url::parse(line).ok().filter(safe_web) else {
+                continue;
+            };
+            let url = file_share(url);
+            if !seen.insert(address_key(&url)) {
+                continue;
+            }
+            // The actual path must name a file. A fragment on a replacement is not proof.
+            let name = mdm_engine::naming::file_name(None, &url).to_ascii_lowercase();
+            if !name.contains('.') {
+                continue;
+            }
+            let Some(&Some(i)) = targets.get(&name) else {
+                continue;
+            };
+            let l = &self.links[i];
+            if !blocked(l) || l.known || (l.url.scheme() == "https" && url.scheme() != "https") {
+                continue;
+            }
+            candidates
+                .entry(i)
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(url));
+        }
+        let mut count = 0;
+        for (i, candidate) in candidates {
+            if let Some(url) = candidate {
+                self.links[i].replace_address(url);
+                count += 1;
+            }
+        }
+        format!("Matched {count} of {total}. Review and select verified files.")
+    }
+
     fn recheck_unresolved(&mut self) {
         for l in self
             .links
@@ -660,9 +734,16 @@ impl Grabber {
         let mut seen: std::collections::HashSet<_> =
             self.links.iter().map(|l| address_key(&l.url)).collect();
         let mut changed = std::collections::BTreeSet::new();
-        for d in found {
+        for mut d in found {
             let Ok(url) = Url::parse(&d.url) else {
                 continue;
+            };
+            let url = if d.cookies.is_none() && d.referer.is_none() && !d.private {
+                let file = file_share(url);
+                d.url = file.to_string();
+                file
+            } else {
+                url
             };
             if !seen.insert(address_key(&url)) {
                 continue;
@@ -1399,6 +1480,12 @@ impl Grabber {
         let at =
             |x: f32, y: f32, w: f32| Rect::from_min_size(o + vec2(x, BUTTONS_Y + y), vec2(w, 22.0));
         if let Some(i) = target {
+            if ui.put(at(357.0,23.0,185.0),egui::Button::new("Paste matching links"))
+                .on_hover_text("Replace blocked files by unique filename. Copy one direct URL per line. Review matches before selecting them.")
+                .clicked() {
+                self.recovery_error = self.paste_matches(&crate::clipboard_text().unwrap_or_default());
+                ui.ctx().request_repaint();
+            }
             let l = &mut self.links[i];
             ui.put(
                 at(12.0, 0.0, 610.0),
@@ -1444,11 +1531,7 @@ impl Grabber {
                 };
                 if let Some(url) = replacement {
                     if paste {
-                        l.found.url = url.to_string();
-                        l.found.cookies = None;
-                        l.found.referer = None;
-                        l.found.user_agent = None;
-                        l.url = url;
+                        l.replace_address(file_share(url));
                     }
                     l.browser_return = None;
                     l.state = LinkState::Unchecked;
@@ -1460,11 +1543,9 @@ impl Grabber {
                     self.recovery_error = "Copy one HTTP(S) file link.".into();
                 }
             }
-            ui.put(
-                at(357.0, 23.0, 265.0),
-                egui::Label::new(&self.recovery_error),
-            );
-            let hint = if l.browser_return.is_some() {
+            let hint = if !self.recovery_error.is_empty() {
+                self.recovery_error.as_str()
+            } else if l.browser_return.is_some() {
                 "Complete verification and return here. Jetril will recheck this link once."
             } else if self.check_enabled {
                 "Open page to verify. Auto-retry on return. Still blocked? Paste a reusable file URL."
@@ -1475,9 +1556,11 @@ impl Grabber {
         } else {
             ui.put(
                 at(12.0, 23.0, 610.0),
-                egui::Label::new(
-                    "Unresolved links stay here for review when you start a download.",
-                ),
+                egui::Label::new(if self.recovery_error.is_empty() {
+                    "Unresolved links stay here for review when you start a download."
+                } else {
+                    self.recovery_error.as_str()
+                }),
             );
         }
         let ready = self
@@ -1978,6 +2061,54 @@ impl Grabber {
 
 /// Two addresses for one file: the same but for case in the host, a default port or a
 /// `#fragment`.
+fn match_name(url: &Url, name: &str) -> String {
+    if let Some(hint) = url
+        .fragment()
+        .filter(|s| s.contains('.') && !s.contains(['/', '\\', '?', '=']))
+    {
+        let mut file = url.clone();
+        file.set_path(hint);
+        return mdm_engine::naming::file_name(None, &file).to_ascii_lowercase();
+    }
+    name.to_ascii_lowercase()
+}
+
+// Only rewrite ordinary HTTPS file shares. Keep folder links and signed queries intact.
+fn file_share(mut url: Url) -> Url {
+    if !safe_web(&url) || url.scheme() != "https" || url.port().is_some() {
+        return url;
+    }
+    let path: Vec<_> = url.path().split('/').collect();
+    match url.host_str() {
+        Some("www.dropbox.com" | "dropbox.com")
+            if matches!(path.as_slice(), ["", "s", _, _] | ["", "scl", "fi", _, _])
+                && path[1..].iter().all(|v| !v.is_empty()) =>
+        {
+            let mut query: Vec<_> = url
+                .query()
+                .unwrap_or_default()
+                .split('&')
+                .filter(|v| !v.is_empty() && !matches!(v.split('=').next(), Some("dl" | "raw")))
+                .collect();
+            query.push("dl=1");
+            let query = query.join("&");
+            url.set_query(Some(&query));
+        }
+        Some("github.com")
+            if url.query().is_none()
+                && path.len() >= 6
+                && path[3] == "blob"
+                && path[1..].iter().all(|v| !v.is_empty()) =>
+        {
+            let raw = format!("/{}/{}/raw/{}", path[1], path[2], path[4..].join("/"));
+            url.set_path(&raw);
+            url.set_fragment(None);
+        }
+        _ => {}
+    }
+    url
+}
+
 fn address_key(url: &Url) -> Url {
     let mut key = url.clone();
     key.set_fragment(None);
@@ -2073,6 +2204,80 @@ pub fn state_of(e: &mdm_engine::Error) -> LinkState {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn file_share_rules() {
+        let resolve = |u: &str| file_share(Url::parse(u).unwrap()).to_string();
+        assert_eq!(
+            resolve("https://www.dropbox.com/scl/fi/id/a.zip?dl=0&rlkey=x%2By&raw=1"),
+            "https://www.dropbox.com/scl/fi/id/a.zip?rlkey=x%2By&dl=1"
+        );
+        assert_eq!(
+            resolve("https://github.com/user/repo/blob/main/A%20B.zip#L1"),
+            "https://github.com/user/repo/raw/main/A%20B.zip"
+        );
+        for u in [
+            "https://github.com.evil.test/user/repo/blob/main/a",
+            "https://www.dropbox.com/scl/fo/id/folder?dl=0",
+            "https://github.com/user/repo/blob/main/a?token=x",
+            "https://user:pass@dropbox.com/s/id/f.zip",
+        ] {
+            assert_eq!(resolve(u), u);
+        }
+    }
+
+    #[test]
+    fn verified_batch_only_matches_unique_blocked_files() {
+        let mut g = grabber();
+        g.check_enabled = true;
+        g.add(
+            [
+                "x#part01.rar",
+                "part02.rar",
+                "a/file.zip",
+                "b/file.zip",
+                "ready.pdf",
+                "private.iso",
+                "busy.bin",
+            ]
+            .into_iter()
+            .map(|s| link(&format!("https://old.test/{s}"), Some("https://old.test/")))
+            .collect(),
+            String::new(),
+            |_| false,
+        );
+        for l in &mut g.links {
+            l.state = LinkState::Verify;
+            l.on = false;
+            l.found.cookies = Some("session=old".into());
+        }
+        g.links[0].found.private = true;
+        g.links[4].state = LinkState::Online;
+        g.links[4].on = true;
+        g.links[6].state = LinkState::Checking;
+        let before = g.links[0].pkg;
+        let text = "https://new.test/part02.rar?token=1\nhttps://new.test/PART01.rar\nhttps://new.test/file.zip\nhttps://new.test/ready.pdf\nhttp://new.test/private.iso\nhttps://new.test/busy.bin\nhttps://user:test@new.test/private.iso";
+        assert!(g.paste_matches(text).starts_with("Matched 2 of 7"));
+        assert_eq!(g.links[0].pkg, before);
+        assert!(
+            g.links[0].found.private
+                && g.links[0].found.cookies.is_none()
+                && g.links[0].found.referer.is_none()
+        );
+        assert_eq!(g.links[1].found.url, "https://new.test/part02.rar?token=1");
+        assert_eq!(g.to_check().len(), 2);
+        assert!(g.links[..2].iter().all(|l| !l.on));
+        assert!(
+            g.links[2..]
+                .iter()
+                .all(|l| l.url.host_str() == Some("old.test"))
+        );
+        assert!(g.links[4].on);
+        assert!(
+            g.paste_matches("https://a.test/private.iso\nhttps://b.test/private.iso")
+                .starts_with("Matched 0")
+        );
+    }
+
     #[test]
     fn manifest_and_expiry() {
         let digest = "a".repeat(64);
@@ -2402,6 +2607,32 @@ mod tests {
         }
         assert!(g.keep_unresolved());
         assert_eq!(g.links.len(), 5);
+        g.links[0].name = "fresh.zip".into();
+        g.links[3].name = "other.zip".into();
+        let report = g.paste_matches(&format!("http://{addr}/other.zip\nhttp://{addr}/fresh.zip"));
+        assert!(report.starts_with("Matched 2"));
+        let checks = g.to_check();
+        assert_eq!(checks.len(), 2);
+        for (i, url, found) in checks {
+            assert_eq!(url.as_str(), found.url);
+            let result = rt
+                .block_on(mdm_engine::probe(
+                    url,
+                    Default::default(),
+                    &Default::default(),
+                ))
+                .map_err(|e| state_of(&e));
+            g.checking(i, Arc::new(Mutex::new(Some(result))));
+        }
+        g.take_answers();
+        assert!(g.picked().is_empty());
+        for i in [0, 3] {
+            assert_eq!(g.links[i].state, LinkState::Online);
+            g.links[i].on = true;
+        }
+        assert_eq!(g.picked().iter().map(|p| p.links.len()).sum::<usize>(), 2);
+        assert!(g.keep_unresolved());
+        assert_eq!(g.links.len(), 3);
         g.recheck_unresolved();
         assert!(g.links.iter().all(pending));
         drop(std::net::TcpStream::connect(addr).unwrap());

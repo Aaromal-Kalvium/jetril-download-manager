@@ -82,6 +82,22 @@ with sync_playwright() as p, tempfile.TemporaryDirectory() as temp:
         expect(popup.locator('#copy')).to_be_disabled()
         popup.fill('#search','absent')
         expect(popup.locator('#save')).to_be_disabled()
+        page.evaluate("""() => {
+            window.getSelection().removeAllRanges();
+            const root = document.body.appendChild(document.createElement('div')).attachShadow({mode:'open'});
+            root.innerHTML = '<button data-download-url="/fresh.zip?sign=x%2By">Save</button>' +
+                '<a href="/fresh.zip?sign=x%2By">Same</a><button data-href="javascript:alert(1)">Skip</button>' +
+                '<button data-file-url="https://user:test@fixture.test/unsafe.zip">Skip</button>' +
+                '<video preload="none"><source src="/movie.mp4"></video><audio src="blob:null/test"></audio>';
+            document.body.insertAdjacentHTML('beforeend','<button data-file-url="report.pdf">Get</button>');
+        }""")
+        popup.click('#refresh')
+        expect(popup.locator('#count')).to_have_text('506 of 506 links')
+        popup.fill('#search','fresh.zip')
+        popup.check('#all')
+        popup.click('#copy')
+        assert popup.evaluate('window.copied') == 'https://fixture.test/fresh.zip?sign=x%2By'
+        print('PASS dynamic buttons, open shadow roots, media sources and signed query preservation')
         page.goto('about:blank')
         popup.click('#refresh')
         expect(popup.locator('#status')).to_have_text('Page unavailable')

@@ -1,12 +1,12 @@
-# Jetril Link Grabber 1.1.0
+# Jetril Link Grabber 1.2.0
 
-Collect links from a page in Chrome or Edge and review them in Jetril for Windows Preview 15. Exit older copies from the system tray and run the Preview 15 installer to register the helper for this Windows account.
+Collect links from a page in Chrome or Edge and review them in Jetril for Windows Preview 23. Exit older copies from the system tray and run the Preview 23 installer to register the helper for this Windows account.
 
-1. Extract Jetril-Link-Grabber-1.1.0.zip into a permanent folder. Keep that folder after installation.
+1. Extract Jetril-Link-Grabber-1.2.0.zip into a permanent folder. Keep that folder after installation.
 2. Open chrome://extensions or edge://extensions and enable Developer mode.
 3. Click **Load unpacked** and choose the extracted folder containing manifest.json. Pin Jetril Link Grabber.
 4. Visit a normal web page. Optionally highlight a group of links before clicking the extension. Highlighted links start selected.
-5. Search or filter by file type. Tick individual links or **Select shown**. Only checked links in the current view are exported.
+5. After signing in or completing a browser check, click **Scan again** to find newly rendered file buttons, media sources and links inside open shadow roots. Search or filter by file type. Tick individual links or **Select shown**. Only checked links in the current view are exported.
 6. Click **Send to Jetril**. The helper opens Jetril if needed and appends your selection to the Add download window. If the response is uncertain, check the app before trying again.
 7. For Preview 14, portable copies or batches exceeding the 1 MiB message limit, click **Copy links**, switch to the Jetril dashboard and press **Ctrl+V**. Review the batch before starting it. Alternatively, save a .txt file and drag it onto Jetril for web links.
 
@@ -21,3 +21,5 @@ The extension uses activeTab and scripting to read the current page when invoked
 From the repository root, install Python Playwright and its Chromium browser. Run python tools/test-jetril-link-grabber.py. The test uses a temporary copy with access to an intercepted fixture and simulated clipboard and native message responses. For a manual check, load the original folder, click the toolbar icon on a regular website and send links with Jetril closed and again with an existing draft. Check that downloads wait for confirmation.
 
 Distributed under the included GPL license.
+
+For blocked links in an existing Preview 23 review, use **Copy links** and then **Paste matching links** in the desktop review. Only unique filenames match. Review the addresses and check the files you want. Use **Paste direct link** for an individual opaque URL. Session cookies stay in the browser. Scripts, blob URLs and protected streams may require downloading in the browser.

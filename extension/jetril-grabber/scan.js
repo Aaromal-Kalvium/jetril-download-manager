@@ -32,10 +32,30 @@ function grabPage() {
       add(value, selected);
     }
   }
-  for (const a of document.querySelectorAll("a[href],area[href]")) {
-    const raw = a.getAttribute("href").trim();
-    const selected = !!selection && !selection.isCollapsed && selection.containsNode(a,true);
-    add(raw, selected, a.textContent.trim().slice(0,240));
+  // Snapshot rendered controls after a user gesture. Never click, run site code,
+  // read form fields or inspect network requests to discover a download.
+  const roots = [document];
+  let visited = 0;
+  scan: for (const root of roots) {
+    const nodes = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+    for (let node = nodes.nextNode(); node; node = nodes.nextNode()) {
+      if (++visited > 100000) { skipped = true; break scan; }
+      if (node.shadowRoot) roots.push(node.shadowRoot);
+      const anchor = node.matches("a[href],area[href]");
+      const media = node.matches("audio[src],video[src],audio source[src],video source[src]");
+      const control = node.matches("[data-download-url],[data-file-url],button[data-href],[role=button][data-href]");
+      if (!anchor && !media && !control) continue;
+      const selected = !!selection && !selection.isCollapsed && selection.containsNode(node,true);
+      if (anchor) add(node.getAttribute("href").trim(),selected,node.textContent.trim().slice(0,240));
+      if (media) add(node.getAttribute("src").trim(),selected);
+      if (control) {
+        for (const attr of ["data-download-url","data-file-url","data-href"]) {
+          const raw = node.getAttribute(attr)?.trim();
+          if (raw && !/[\s<>"`]/.test(raw) && /^(?:https?:\/\/|\.{0,2}\/|[^:?#]+\.[a-z0-9]{1,8}(?:[?#]|$))/i.test(raw))
+            add(raw,selected);
+        }
+      }
+    }
   }
   if (selection && !selection.isCollapsed) plain(selection.toString(), true);
   plain(document.body?.innerText || "", false);

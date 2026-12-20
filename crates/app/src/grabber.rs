@@ -389,10 +389,21 @@ impl Grabber {
     }
     fn mirrors(&self) -> Vec<String> {
         let mut files = std::collections::BTreeMap::new();
+        let mut aliases = std::collections::BTreeMap::new();
         for l in &self.links {
             let name = l.name.to_lowercase();
-            if mdm_extract::volume_key(&name).is_none() {
+            if name.trim().is_empty() {
                 continue;
+            }
+            let expected = self.packages[l.pkg]
+                .checks
+                .get(&l.name)
+                .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()));
+            if let Some(hash) = expected {
+                aliases
+                    .entry(hash.to_ascii_lowercase())
+                    .or_insert_with(std::collections::BTreeSet::new)
+                    .insert(name.clone());
             }
             let (count, sizes, hashes) = files
                 .entry((self.packages[l.pkg].folder.to_lowercase(), name))
@@ -401,7 +412,7 @@ impl Grabber {
                     std::collections::BTreeSet::new(),
                     std::collections::BTreeSet::new(),
                 ));
-            hashes.insert(self.packages[l.pkg].checks.get(&l.name));
+            hashes.insert(expected.map(|h| h.to_ascii_lowercase()));
             *count += 1;
             if let Some(size) = l.size {
                 sizes.insert(size);
@@ -424,6 +435,17 @@ impl Grabber {
                     }
                 )
             })
+            .chain(
+                aliases
+                    .into_values()
+                    .filter(|names| names.len() > 1)
+                    .map(|names| {
+                        format!(
+                            "Same expected SHA-256 under different names · {}",
+                            names.into_iter().collect::<Vec<_>>().join(", ")
+                        )
+                    }),
+            )
             .collect()
     }
     fn apply_filter(&mut self) {
@@ -1123,6 +1145,10 @@ impl Grabber {
                         .ok()
                         .and_then(|s| manifest(&s))
                     {
+                        Some(map) if self.links.iter().any(|l| {
+                            let old=self.packages[l.pkg].checks.get(&l.name);
+                            old.zip(map.get(&l.name)).is_some_and(|(a,b)|!a.eq_ignore_ascii_case(b))
+                        }) => "Checksum conflict. Kept the previously imported values.".into(),
                         Some(map) => {
                             let mut count = 0;
                             for l in &self.links {
@@ -1133,7 +1159,7 @@ impl Grabber {
                                     count += 1;
                                 }
                             }
-                            format!("{count} matching filenames · verified on download")
+                            format!("{count} matching filenames · will verify after download")
                         }
                         None => "Invalid or conflicting checksums".into(),
                     };
@@ -1211,11 +1237,11 @@ impl Grabber {
             "grabber-source",
         );
         let sets = self.part_sets();
-        let shift = if sets.is_empty() {
+        let mirrors = self.mirrors();
+        let shift = if sets.is_empty() && mirrors.is_empty() {
             0.0
         } else {
             let ready = self.parts(true);
-            let mirrors = self.mirrors();
             let mut gaps = mirrors.clone();
             gaps.extend(self.gaps());
             for (k, indices) in &sets {
@@ -1228,7 +1254,7 @@ impl Grabber {
                 egui::RichText::new("Archive parts · Check totals and numbering…")
             } else {
                 egui::RichText::new(format!(
-                    "Check archive parts ({}) · {}",
+                    "Check mirrors and parts ({}) · {}",
                     gaps.len(),
                     gaps[0]
                 ))
@@ -1244,7 +1270,7 @@ impl Grabber {
                 self.parts_open = true;
             }
             let mut opened = self.parts_open;
-            egui::Window::new("Archive parts").open(&mut opened).default_width(420.0).vscroll(true).max_height(365.0).show(ui.ctx(),|ui|{
+            egui::Window::new("Mirrors and archive parts").open(&mut opened).default_width(420.0).vscroll(true).max_height(365.0).show(ui.ctx(),|ui|{
                 ui.label("Checks filenames in this review (including unchecked links) and the download list for the same folder. File contents and availability are not verified.");
                 ui.label("Set the expected total to check the final part. Zero means unknown.");
                 for warning in &mirrors {ui.label(warning);}
@@ -1990,8 +2016,14 @@ fn safe_web(url: &Url) -> bool {
 fn manifest(text: &str) -> Option<std::collections::BTreeMap<String, String>> {
     let mut out = std::collections::BTreeMap::new();
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let line = line.trim_start_matches('\u{feff}').trim();
+        if line.starts_with('#') {
+            continue;
+        }
         let (hash, name) = line.split_once(char::is_whitespace)?;
-        let name = name.trim_start().trim_start_matches('*');
+        let name = name.trim_start();
+        let name = name.strip_prefix('*').unwrap_or(name);
+        let name = name.strip_prefix("./").unwrap_or(name);
         if name.is_empty() || hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
         }
@@ -2003,7 +2035,7 @@ fn manifest(text: &str) -> Option<std::collections::BTreeMap<String, String>> {
             return None;
         }
     }
-    Some(out)
+    (!out.is_empty()).then_some(out)
 }
 fn blocked(l: &Link) -> bool {
     matches!(
@@ -2075,6 +2107,29 @@ mod tests {
         assert!(!g.links[0].on && matches!(g.links[0].state, LinkState::Unchecked));
         assert!(g.links[1].known && matches!(g.links[1].state, LinkState::Verify));
         assert!(matches!(g.links[2].state, LinkState::Online));
+    }
+
+    #[test]
+    fn reliability_regular_mirrors_and_manifest() {
+        let mut g = Grabber::new(PathBuf::new(), vec![], false, false);
+        g.add(
+            vec![
+                link("https://a.org/demo.iso", None),
+                link("https://b.org/demo.iso", None),
+                link("https://c.org/other.img", None),
+            ],
+            String::new(),
+            |_| false,
+        );
+        assert!(g.mirrors().iter().any(|m| m.starts_with("Possible mirror")));
+        let digest = "B".repeat(64);
+        let input = format!("# release\n{digest}  ./demo.iso\n{digest} *other.img");
+        let checks = manifest(&input).unwrap();
+        for pkg in &mut g.packages {
+            pkg.checks = checks.clone();
+        }
+        assert!(g.mirrors().iter().any(|m| m.contains("different names")));
+        assert!(manifest(&format!("{input}\n{}  demo.iso", "a".repeat(64))).is_none());
     }
 
     #[test]

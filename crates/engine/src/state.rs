@@ -47,6 +47,9 @@ pub struct ResumeState {
     /// a GET (301, 302, 303): `final_url` is asked with GET.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub final_get: bool,
+    /// A user-supplied replacement must reproduce all previously saved bytes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub check_replacement: bool,
 }
 
 impl ResumeState {
@@ -64,6 +67,7 @@ impl ResumeState {
             checksum: None,
             asked_as_mdm: false,
             final_get: false,
+            check_replacement: false,
         }
     }
 

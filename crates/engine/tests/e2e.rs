@@ -2117,3 +2117,109 @@ async fn bonded_tail_race_commits_once() {
         4 << 20
     );
 }
+
+#[tokio::test]
+async fn reliability_resume_when_ranges_disappear() {
+    let s = server("rate=2M").await;
+    let (_dir, path) = paused(&s, "/gen/8M/recover.bin?seed=17").await;
+    s.set_faults(Faults::parse("no_range=true&rate=8M").unwrap());
+    let opts = Options {
+        max_retries: 0,
+        checksum: Some(sha256_of(17, 8 << 20)),
+        ..fast_opts()
+    };
+    let out = Download::resume(path.clone(), Default::default(), opts)
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert!(mdm_engine::verify::matches(&out.path, &sha256_of(17, 8 << 20)).unwrap());
+    assert!(!path.exists());
+}
+
+#[tokio::test]
+async fn reliability_replacement_checks_saved_bytes_and_keeps_partial() {
+    let s = server("rate=2M").await;
+    let (_dir, path) = paused(&s, "/gen/8M/old.bin?seed=11").await;
+    let mut state = mdm_engine::state::ResumeState::load(&path).unwrap();
+    state.check_replacement = true;
+    state.url = s.url("/gen/8M/other.bin?seed=12").parse().unwrap();
+    state.final_url = state.url.clone();
+    state.write(&path).unwrap();
+    let err = Download::resume(path.clone(), Default::default(), fast_opts())
+        .unwrap()
+        .wait()
+        .await
+        .unwrap_err();
+    assert!(matches!(err, mdm_engine::Error::FileChanged), "{err}");
+    assert!(!state.dest.exists());
+    assert_eq!(mdm_engine::state::ResumeState::load(&path).unwrap(), state);
+    state.url = s.url("/gen/8M/new.bin?seed=11").parse().unwrap();
+    state.final_url = state.url.clone();
+    state.write(&path).unwrap();
+    let out = Download::resume(path, Default::default(), fast_opts())
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert!(mdm_engine::verify::matches(&out.path, &sha256_of(11, 8 << 20)).unwrap());
+}
+
+#[tokio::test]
+async fn reliability_three_interruptions_verify_end_to_end() {
+    let s = server("rate=2M").await;
+    let (_dir, path) = paused(&s, "/gen/24M/interrupt.bin?seed=33").await;
+    let opts = Options {
+        checksum: Some(sha256_of(33, 24 << 20)),
+        ..fast_opts()
+    };
+    for _ in 0..2 {
+        let before = mdm_engine::state::ResumeState::load(&path)
+            .unwrap()
+            .downloaded();
+        let job = Download::resume(path.clone(), Default::default(), opts.clone()).unwrap();
+        let start = std::time::Instant::now();
+        while job.snapshot().downloaded < before + (1 << 20) {
+            assert!(start.elapsed() < std::time::Duration::from_secs(20));
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+        job.cancel();
+        assert!(matches!(
+            job.wait().await,
+            Err(mdm_engine::Error::Cancelled)
+        ));
+        assert!(
+            mdm_engine::state::ResumeState::load(&path)
+                .unwrap()
+                .downloaded()
+                > before
+        );
+    }
+    let out = Download::resume(path, Default::default(), opts)
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert!(mdm_engine::verify::matches(&out.path, &sha256_of(33, 24 << 20)).unwrap());
+}
+
+#[tokio::test]
+async fn reliability_rechecks_checksum_after_final_rename() {
+    let s = server("rate=2M").await;
+    let (_dir, path) = paused(&s, "/gen/8M/renamed.bin?seed=26").await;
+    let saved = mdm_engine::state::ResumeState::load(&path).unwrap();
+    std::fs::rename(mdm_engine::naming::part_path(&saved.dest), &saved.dest).unwrap();
+    let opts = Options {
+        checksum: Some(sha256_of(26, 8 << 20)),
+        ..fast_opts()
+    };
+    let result = Download::resume(path.clone(), Default::default(), opts)
+        .unwrap()
+        .wait()
+        .await;
+    assert!(matches!(
+        result,
+        Err(mdm_engine::Error::ChecksumMismatch(_))
+    ));
+    assert!(path.exists() && saved.dest.exists());
+}

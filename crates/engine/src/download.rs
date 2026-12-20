@@ -2153,6 +2153,137 @@ async fn run_fresh_ftp(
     finish(shared, file, &dest, size, stamp)
 }
 
+// Use only the uncapped primary route. Preserve the original checkpoint until
+// finish: cancellation or a mismatch leaves every previously saved byte intact.
+async fn recover_full_response(
+    ctx: &Ctx,
+    cancel: &CancellationToken,
+    replacement: bool,
+) -> Result<(), Error> {
+    let target = ctx.target();
+    if ctx.ftp.is_some()
+        || target.post.is_some()
+        || !matches!(target.url.scheme(), "http" | "https")
+        || ctx.opts.budgets.first().is_some_and(Option::is_some)
+    {
+        return Err(Error::RangesUnavailable);
+    }
+    ctx.shared.event(if replacement {
+        "Checking replacement against saved bytes"
+    } else {
+        "Server ignored ranges. Checking a full response against saved bytes"
+    });
+    let (resp, ..) = get(
+        &ctx.client,
+        target.url,
+        target.headers,
+        None,
+        &ctx.opts.user_agent,
+        cancel,
+    )
+    .await?;
+    if !ctx.web_page_ok && is_web_page(resp.headers()) {
+        return Err(Error::GotWebPage);
+    }
+    if resp.status() != StatusCode::OK
+        || resp.content_length() != Some(ctx.size)
+        || (!replacement && !same_file(ctx, &resp))
+    {
+        return Err(Error::FileChanged);
+    }
+    let planner = ctx
+        .shared
+        .planner
+        .lock()
+        .unwrap()
+        .take()
+        .expect("resume planner");
+    let ranges = Arc::new(planner.save());
+    {
+        let mut view = ctx.shared.view.lock().unwrap();
+        view.connections.clear();
+        view.downloaded = planner.downloaded();
+    }
+    let result = checked_stream(ctx, Body::Http(resp), ranges, cancel).await;
+    if result.is_err() {
+        *ctx.shared.planner.lock().unwrap() = Some(planner);
+    }
+    result
+}
+
+async fn checked_stream(
+    ctx: &Ctx,
+    mut body: Body,
+    ranges: Arc<Vec<crate::planner::SavedSegment>>,
+    cancel: &CancellationToken,
+) -> Result<(), Error> {
+    let mut pos = 0u64;
+    ctx.shared.conn(0, |c| c.status = ConnStatus::Receiving);
+    while let Some(chunk) = tokio::select! {
+        _=cancel.cancelled()=>return Err(Error::Cancelled),
+        next=body.chunk()=>next?,
+    } {
+        let n = chunk.len() as u64;
+        if n > ctx.size - pos {
+            return Err(Error::FileChanged);
+        }
+        let paid = async {
+            ctx.shared.limiter.acquire(n).await;
+            if let Some(global) = &ctx.opts.global {
+                global.acquire(n).await;
+            }
+        };
+        tokio::select! {_=cancel.cancelled()=>return Err(Error::Cancelled),_=paid=>{}}
+        if let Some(counter) = ctx.opts.route_bytes.as_ref().and_then(|v| v.first()) {
+            counter.fetch_add(n, Ordering::Relaxed);
+        }
+        let file = ctx.file.clone();
+        let spans = ranges.clone();
+        let added = tokio::task::spawn_blocking(move || -> Result<u64, Error> {
+            let mut at = pos;
+            let mut added = 0;
+            let end = pos + n;
+            let first = spans.partition_point(|s| s.end <= pos);
+            for span in &spans[first..] {
+                if at == end {
+                    break;
+                }
+                let until = end.min(span.end);
+                let known = span.cursor.clamp(at, until);
+                if known > at
+                    && read_at(&file, at, (known - at) as usize)?
+                        != chunk[(at - pos) as usize..(known - pos) as usize]
+                {
+                    return Err(Error::FileChanged);
+                }
+                if known < until {
+                    write_all_at(
+                        &file,
+                        known,
+                        &chunk[(known - pos) as usize..(until - pos) as usize],
+                    )?;
+                    added += until - known;
+                }
+                at = until;
+            }
+            if at != end {
+                return Err(Error::ShortBody);
+            }
+            Ok(added)
+        })
+        .await
+        .expect("recovery writer panicked")?;
+        pos += n;
+        ctx.shared.view.lock().unwrap().downloaded += added;
+        ctx.shared.conn(0, |c| c.downloaded = pos);
+    }
+    if pos != ctx.size {
+        return Err(Error::ShortBody);
+    }
+    ctx.shared.conn(0, |c| c.status = ConnStatus::Finished);
+    Ok(())
+}
+
 async fn run_resume(
     saved: ResumeState,
     state_file: PathBuf,
@@ -2177,6 +2308,12 @@ async fn run_resume(
     let part = naming::part_path(&saved.dest);
     // A crash between the final rename and removing the state file: the download is complete.
     if !part.exists() && std::fs::metadata(&saved.dest).is_ok_and(|m| m.len() == saved.size) {
+        verify_path(
+            &shared,
+            saved.dest.clone(),
+            opts.checksum.as_ref().or(saved.checksum.as_ref()),
+        )
+        .await?;
         let _ = std::fs::remove_file(&state_file);
         shared.set_state(State::Completing);
         return Ok(Outcome {
@@ -2309,7 +2446,22 @@ async fn run_resume(
         .then(|| ctx.validators.lock().unwrap().last_modified.clone())
         .flatten()
         .and_then(|lm| httpdate::parse_http_date(&lm).ok());
-    segmented(ctx, saved, None).await?;
+    // A replacement may have a different host and validators. Never splice it
+    // into the previous representation based on a filename or length alone.
+    let replacement = saved.check_replacement;
+    let replay = if replacement {
+        true
+    } else {
+        match segmented(ctx.clone(), saved, None).await {
+            Ok(()) => false,
+            Err(Error::RangesUnavailable) => true,
+            Err(error) => return Err(error),
+        }
+    };
+    if replay {
+        recover_full_response(&ctx, &cancel, replacement).await?;
+    }
+    drop(ctx);
     verify_part(&shared, &dest, checksum.as_ref()).await?;
     finish(&shared, file, &dest, size, stamp)
 }
@@ -2357,15 +2509,22 @@ async fn verify_part(
     dest: &Path,
     hash: Option<&crate::verify::Hash>,
 ) -> Result<(), Error> {
+    verify_path(shared, naming::part_path(dest), hash).await
+}
+
+async fn verify_path(
+    shared: &Shared,
+    path: PathBuf,
+    hash: Option<&crate::verify::Hash>,
+) -> Result<(), Error> {
     static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
     let Some(hash) = hash.cloned() else {
         return Ok(());
     };
     shared.set_state(State::Verifying);
     let _slot = SLOTS.acquire().await.map_err(|_| Error::Cancelled)?;
-    let part = naming::part_path(dest);
     let algo = hash.algo;
-    let ok = tokio::task::spawn_blocking(move || crate::verify::matches(&part, &hash))
+    let ok = tokio::task::spawn_blocking(move || crate::verify::matches(&path, &hash))
         .await
         .expect("verifier panicked")?;
     if ok {

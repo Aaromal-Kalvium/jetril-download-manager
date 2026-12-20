@@ -2575,6 +2575,7 @@ impl App {
             return;
         }
         item.paused_by_user = false;
+        item.recovery = None;
         self.dirty = true;
         // A video from a page: yt-dlp, not the engine.
         if self.item(id).is_some_and(|i| i.video.is_some()) {
@@ -3326,12 +3327,72 @@ impl App {
         }
     }
 
+    /// Commit the new address to the matching checkpoint first. If that fails,
+    /// the old URL, credentials, and queued item remain usable.
+    fn update_source(item: &mut Item, url: &url::Url) -> Result<(), String> {
+        if item.live.is_some() {
+            return Err("Pause the download before replacing its link.".into());
+        }
+        if !mdm_engine::supported(url) || !url.username().is_empty() || url.password().is_some() {
+            return Err("Choose a supported download address without embedded credentials.".into());
+        }
+        let path = state_path(&item.dest);
+        if path.try_exists().map_err(|e| e.to_string())? {
+            let mut saved = mdm_engine::state::ResumeState::load(&path)?;
+            if saved.url != item.url || saved.dest != item.dest {
+                return Err(
+                    "The partial download belongs to another file. The link was not changed."
+                        .into(),
+                );
+            }
+            if !matches!(url.scheme(), "http" | "https")
+                || !matches!(item.url.scheme(), "http" | "https")
+            {
+                return Err("Partial file link replacement requires HTTP or HTTPS.".into());
+            }
+            saved.url = url.clone();
+            saved.final_url = url.clone();
+            saved.check_replacement = true;
+            saved.write(&path).map_err(|e| e.to_string())?;
+        } else if item.downloaded > 0
+            && item.status != Status::Complete
+            && item.video.is_none()
+            && item.torrent.is_none()
+            && item.gallery.is_none()
+        {
+            return Err(
+                "Resume information is missing. The partial download was left untouched.".into(),
+            );
+        }
+        item.context.post = None;
+        item.context.post_type = None;
+        item.context.final_url = None;
+        if url.origin() != item.url.origin() {
+            item.context.cookies = None;
+            item.context.cookie_jar.clear();
+            item.context.proxy = None;
+            item.context.proxy_pac = None;
+            item.context.proxy_login = false;
+        }
+        Ok(())
+    }
+
     /// File Properties → OK.
     fn apply_properties(&mut self, c: crate::properties::Changes) {
         let Some(item) = self.item(c.id) else { return };
+        let new_origin = c
+            .address
+            .as_ref()
+            .is_some_and(|url| url.origin() != item.url.origin());
+        if let Some(url) = &c.address
+            && let Err(message) = Self::update_source(item, url)
+        {
+            self.notice = Some(("Refresh link", message));
+            return;
+        }
         item.description = c.description;
-        item.login = c.login;
-        item.context.referer = c.referer;
+        item.login = if new_origin { None } else { c.login };
+        item.context.referer = if new_origin { None } else { c.referer };
         // "Through …" changed (#44): the next start goes the new way. The service's link is
         // dropped from the resume state: directly, it continues from the host's own address;
         // through the account, from a new link the service gives. The size and validators
@@ -3353,21 +3414,15 @@ impl App {
             });
         }
         if let Some(url) = c.address {
-            // Refresh download address: the resume state follows, so the download continues
-            // from the new address (its size and validators still have to match).
-            let state = mdm_engine::state::state_path(&item.dest);
-            if let Ok(mut saved) = mdm_engine::state::ResumeState::load(&state) {
-                saved.url = url.clone();
-                saved.final_url = url.clone();
-                let _ = saved.write(&state);
-            }
             item.note(crate::i18n::fmt(
                 crate::i18n::t("Address changed to {host}"),
                 &[("host", &crate::i18n::ltr(url.host_str().unwrap_or("?")))],
             ));
             item.url = url;
             item.error = None;
-            if item.status == Status::Error {
+            item.recovery = None;
+            item.paused_by_user = item.status != Status::Complete;
+            if matches!(item.status, Status::Error | Status::Queued) {
                 item.status = Status::Stopped;
             }
         }
@@ -3376,6 +3431,13 @@ impl App {
             .move_to
             .filter(|dir| item.dest.parent() != Some(dir.as_path()))
             .map(|dir| mdm_engine::naming::destination(&dir, &item.file_name));
+        if item.paused_by_user {
+            self.failures.remove(&c.id);
+            self.dashboard.requested.remove(&c.id);
+            self.dashboard.rebinding.remove(&c.id);
+            self.quota.held.retain(|id| *id != c.id);
+            self.adapter_paused.retain(|id| *id != c.id);
+        }
         self.dirty = true;
         if let Some(target) = move_to {
             self.start_move(c.id, target);
@@ -4932,7 +4994,28 @@ impl App {
         }
     }
 
-    /// How a queue sees one of its downloads.
+    fn retry_seconds(
+        item: &Item,
+        failures: &HashMap<u64, (Instant, u32)>,
+        queues: &[Queue],
+    ) -> Option<u64> {
+        let &(at, tries) = failures.get(&item.id)?;
+        if item.paused_by_user
+            || item.recovery.is_some()
+            || !queues.iter().any(|q| {
+                q.running
+                    && q.schedule.retries.is_none_or(|max| tries < max)
+                    && q.items.contains(&item.id)
+            })
+        {
+            return None;
+        }
+        let left = queue::retry_delay(tries)
+            .saturating_sub(at.elapsed())
+            .as_secs();
+        (left > 0).then_some(left)
+    }
+
     /// Every download's standing for the queues, by id.
     fn members(&self, now: Instant) -> std::collections::HashMap<u64, Member> {
         self.items
@@ -4945,6 +5028,7 @@ impl App {
         let id = i.id;
         match i.status {
             Status::Stopped | Status::Queued | Status::Error if i.paused_by_user => Member::Held,
+            Status::Error if i.recovery.is_some() => Member::Held,
             Status::Queued | Status::Stopped => Member::Waiting,
             Status::Downloading => Member::Running,
             Status::Complete => Member::Complete,
@@ -4969,6 +5053,7 @@ impl App {
                     continue;
                 }
                 item.paused_by_user = false;
+                item.recovery = None;
                 self.failures.remove(&id);
                 item.status = Status::Queued;
                 self.dashboard.requested.insert(id);
@@ -5244,6 +5329,7 @@ impl App {
             Cmd::Resume => {
                 for id in many {
                     if self.item(id).is_some_and(|i| i.can_start()) {
+                        self.failures.remove(&id);
                         self.start(id, true);
                     }
                 }
@@ -10052,4 +10138,45 @@ fn live_package_pause() {
     for file in &app.items {
         assert!(std::fs::read(&file.dest).unwrap() == want);
     }
+}
+
+#[test]
+fn reliability_refresh_preserves_state_and_scopes_credentials() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut item = Item::new(
+        1,
+        "https://old.example/file".parse().unwrap(),
+        dir.path().join("file.bin"),
+        Category::General,
+    );
+    item.context.cookies = Some("private".into());
+    item.context.post = Some("private".into());
+    item.downloaded = 5;
+    let new = url::Url::parse("https://new.example/file").unwrap();
+    assert!(App::update_source(&mut item, &new).is_err());
+    assert!(item.context.cookies.is_some());
+    let path = state_path(&item.dest);
+    let mut state = mdm_engine::state::ResumeState::new(
+        item.url.clone(),
+        item.url.clone(),
+        item.dest.clone(),
+        10,
+        Default::default(),
+    );
+    state.segments.push(mdm_engine::planner::SavedSegment {
+        start: 0,
+        cursor: 5,
+        end: 10,
+    });
+    state.write(&path).unwrap();
+    App::update_source(&mut item, &new).unwrap();
+    let updated = mdm_engine::state::ResumeState::load(&path).unwrap();
+    assert!(updated.check_replacement);
+    assert_eq!(updated.url, new);
+    assert_eq!(updated.downloaded(), 5);
+    assert!(item.context.cookies.is_none() && item.context.post.is_none());
+    assert!(
+        App::update_source(&mut item, &new).is_err(),
+        "cannot claim a different checkpoint"
+    );
 }

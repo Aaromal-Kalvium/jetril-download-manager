@@ -675,9 +675,6 @@ pub struct App {
     queues: Vec<Queue>,
     /// Failure time and count per download, for queue retries.
     failures: HashMap<u64, (Instant, u32)>,
-    /// Stopped by hand while they could have run: a running queue leaves them alone until
-    /// they are started again or the queue is started anew (#341).
-    stopped_by_hand: std::collections::HashSet<u64>,
     /// Seconds since local midnight at the last scheduler tick.
     clock: u32,
     /// Scheduler → "Wake the computer to run this queue": the wake set with the system (#142).
@@ -1197,7 +1194,6 @@ impl App {
             last_layout: None,
             queues,
             failures: HashMap::new(),
-            stopped_by_hand: Default::default(),
             clock: seconds_now(),
             wake: Default::default(),
             commands,
@@ -1778,7 +1774,9 @@ impl App {
         self.adapter_paused
             .retain(|id| self.items.iter().any(|i| i.id == *id) && !ready.contains(id));
         for id in ready {
-            self.start(id, false);
+            if self.item(id).is_some_and(|i| !i.paused_by_user) {
+                self.start(id, false);
+            }
         }
     }
 
@@ -2570,13 +2568,14 @@ impl App {
     /// Start or resume a download; `show` opens its progress dialog (IDM's default).
     fn start(&mut self, id: u64, show: bool) {
         self.dashboard.requested.remove(&id);
-        self.stopped_by_hand.remove(&id);
         let rt = self.rt.clone();
         let Some(item) = self.item(id) else { return };
         // A finished gallery may start again: it fetches the files not there yet (#58).
         if item.live.is_some() || (item.status == Status::Complete && item.gallery.is_none()) {
             return;
         }
+        item.paused_by_user = false;
+        self.dirty = true;
         // A video from a page: yt-dlp, not the engine.
         if self.item(id).is_some_and(|i| i.video.is_some()) {
             self.start_video(id, show);
@@ -2762,7 +2761,15 @@ impl App {
     fn stop_by_hand(&mut self, id: u64) {
         self.stop(id);
         self.dashboard.requested.remove(&id);
-        self.stopped_by_hand.insert(id);
+        self.quota.held.retain(|held| *held != id);
+        self.adapter_paused.retain(|held| *held != id);
+        if let Some(item) = self.item(id) {
+            item.paused_by_user = true;
+            if item.status == Status::Queued {
+                item.status = Status::Stopped;
+            }
+            self.dirty = true;
+        }
     }
 
     fn stop_all(&mut self) {
@@ -2801,7 +2808,6 @@ impl App {
     fn remove_download(&mut self, id: u64, files: bool) {
         if self.item(id).is_some_and(|i| i.live.is_none()) {
             self.dashboard.requested.remove(&id);
-            self.stopped_by_hand.remove(&id);
             if let Some(spec) = self.item(id).and_then(|i| i.torrent.clone()) {
                 self.torrent_host.forget(&self.rt, &spec.hash, files);
             } else if files
@@ -4938,11 +4944,7 @@ impl App {
     fn member_of(&self, i: &Item, now: Instant) -> Member {
         let id = i.id;
         match i.status {
-            Status::Stopped | Status::Queued | Status::Error
-                if self.stopped_by_hand.contains(&id) =>
-            {
-                Member::Held
-            }
+            Status::Stopped | Status::Queued | Status::Error if i.paused_by_user => Member::Held,
             Status::Queued | Status::Stopped => Member::Waiting,
             Status::Downloading => Member::Running,
             Status::Complete => Member::Complete,
@@ -4966,12 +4968,12 @@ impl App {
                 if !item.can_start() {
                     continue;
                 }
-                self.stopped_by_hand.remove(&id);
+                item.paused_by_user = false;
                 self.failures.remove(&id);
                 item.status = Status::Queued;
                 self.dashboard.requested.insert(id);
             } else {
-                self.stopped_by_hand.insert(id);
+                item.paused_by_user = true;
                 self.dashboard.requested.remove(&id);
                 self.dashboard.rebinding.remove(&id);
                 if let Some(live) = &item.live {
@@ -4983,8 +4985,30 @@ impl App {
         }
         if !resume {
             self.quota.held.retain(|id| !ids.contains(id));
+            self.adapter_paused.retain(|id| !ids.contains(id));
         }
         self.dirty = true;
+    }
+
+    // Keep the user's stored queue order. Sort a scheduling snapshot only for custom
+    // priorities, preserving the order of peers and the number of occupied slots.
+    fn ordered_queue<'a>(&self, q: &'a Queue) -> std::borrow::Cow<'a, Queue> {
+        let priorities: HashMap<_, _> = self
+            .items
+            .iter()
+            .filter_map(|item| {
+                let p = item.package.as_ref()?.priority;
+                (p != model::PackagePriority::Normal).then_some((item.id, p))
+            })
+            .collect();
+        if priorities.is_empty() {
+            return std::borrow::Cow::Borrowed(q);
+        }
+        let mut sorted = q.clone();
+        sorted
+            .items
+            .sort_by_key(|id| priorities.get(id).copied().unwrap_or_default());
+        std::borrow::Cow::Owned(sorted)
     }
 
     // Standalone downloads can also be selected. Give them the main queue's concurrency cap.
@@ -5010,7 +5034,7 @@ impl App {
                 scoped.items.extend(left.iter().copied());
             }
             starts.extend(queue::to_start(
-                &scoped,
+                &self.ordered_queue(&scoped),
                 |id| {
                     let m = member_in(&members, id);
                     if m == Member::Running || self.dashboard.requested.contains(&id) {
@@ -5058,7 +5082,11 @@ impl App {
             }
             // Each download's standing, looked up once (a linear search per queued id before).
             let members = self.members(now);
-            let starts = queue::to_start(&self.queues[q], |id| member_in(&members, id), now);
+            let starts = queue::to_start(
+                &self.ordered_queue(&self.queues[q]),
+                |id| member_in(&members, id),
+                now,
+            );
             for id in starts {
                 self.start(id, false);
             }
@@ -5101,7 +5129,7 @@ impl App {
                 let running: Vec<u64> = self
                     .items
                     .iter()
-                    .filter(|i| i.live.is_some())
+                    .filter(|i| i.live.is_some() && !i.paused_by_user)
                     .map(|i| i.id)
                     .collect();
                 for id in running {
@@ -5127,8 +5155,10 @@ impl App {
                 for id in std::mem::take(&mut self.quota.held) {
                     if let Some(item) = self.item(id) {
                         item.status = Status::Stopped;
+                        if !item.paused_by_user {
+                            self.start(id, false);
+                        }
                     }
-                    self.start(id, false);
                 }
                 self.dirty = true;
             }
@@ -7856,6 +7886,7 @@ impl App {
                 name: pk.name.clone(),
                 extract: pk.extract,
                 delete_after: pk.delete,
+                priority: Default::default(),
                 password: pk.password.clone(),
             };
             for (d, name, size) in pk.links {
@@ -9571,6 +9602,13 @@ fn batch_crash_restart() {
                 app.add_grabbed(false, vec![picks.remove(0)]);
                 assert_eq!(app.items.len(), 200);
                 if phase == "saved" {
+                    let ids = app.items.iter().map(|i| i.id).collect::<Vec<_>>();
+                    app.control_files(&ids, false);
+                    for i in &mut app.items {
+                        let tag = i.package.as_mut().unwrap();
+                        tag.priority = model::PackagePriority::High;
+                        tag.extract = true;
+                    }
                     store::save(
                         app.next_id,
                         &app.items,
@@ -9614,7 +9652,15 @@ fn batch_crash_restart() {
                 .map(|i| i.id)
                 .collect();
             assert_eq!(group.len(), 200);
-            app.control_files(&group, false);
+            for i in &app.items {
+                let tag = i.package.as_ref().unwrap();
+                assert_eq!(i.paused_by_user, tag.id == first);
+                if tag.id == first {
+                    assert_eq!(i.status, Status::Stopped);
+                    assert_eq!(tag.priority, model::PackagePriority::High);
+                    assert!(tag.extract);
+                }
+            }
             let now = Instant::now();
             let members = app.members(now);
             assert!(
@@ -9727,7 +9773,18 @@ fn live_limits_restart() {
                 .parse::<u64>()
                 .unwrap()
         };
+        if !first {
+            assert!(app.items[0].paused_by_user);
+            assert_eq!(app.items[0].status, Status::Stopped);
+            assert!(app.items[0].downloaded > 0);
+            app.queues[0].items = vec![1];
+            app.start_queue(0);
+            assert!(app.items[0].live.is_none());
+            assert_eq!(app.member_of(&app.items[0], Instant::now()), Member::Held);
+            app.queues[0].running = false;
+        }
         app.start(1, false);
+        assert!(!app.items[0].paused_by_user);
         let start = Instant::now();
         let cap = Some(512 * 1024);
         loop {
@@ -9750,7 +9807,7 @@ fn live_limits_restart() {
         assert_eq!(job.speed_limit(), if first { None } else { cap });
         if first {
             std::fs::write(dir.join("progress"), job.snapshot().downloaded.to_string()).unwrap();
-            app.stop(1);
+            app.stop_by_hand(1);
         }
         if !first {
             app.exercise_reconnect(&ctx);
@@ -9945,6 +10002,15 @@ fn live_package_pause() {
             }]);
         }
     };
+    click(&mut app, "Package settings");
+    click(&mut app, "Low");
+    click(&mut app, "Save package");
+    assert_eq!(app.ordered_queue(&app.queues[0]).items, vec![2, 4, 1, 3]);
+    assert_eq!(app.queues[0].items, vec![1, 2, 3, 4]);
+    click(&mut app, "Package settings");
+    click(&mut app, "Normal");
+    click(&mut app, "Save package");
+    assert_eq!(app.ordered_queue(&app.queues[0]).items, vec![1, 2, 3, 4]);
     click(&mut app, "+");
     click(&mut app, "Pause file");
     assert_eq!(app.items[0].status, Status::Stopped);
@@ -9957,8 +10023,14 @@ fn live_package_pause() {
     wait(&mut app, &|a| {
         a.items[..2].iter().all(|i| i.downloaded > 65536)
     });
+    app.adapter_paused = vec![1, 2, 3];
+    app.quota.held = vec![1, 2, 3];
     click(&mut app, "Pause package");
-    assert!(app.stopped_by_hand.contains(&1) && app.stopped_by_hand.contains(&3));
+    assert_eq!(app.adapter_paused, vec![2]);
+    assert_eq!(app.quota.held, vec![2]);
+    app.adapter_paused.clear();
+    app.quota.held.clear();
+    assert!(app.items[0].paused_by_user && app.items[2].paused_by_user);
     wait(&mut app, &|a| a.items[0].live.is_none());
     let paused = app.items[0].downloaded;
     let before = app.items[1].downloaded;

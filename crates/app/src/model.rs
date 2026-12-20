@@ -347,6 +347,9 @@ pub struct Item {
     pub size: Option<u64>,
     pub downloaded: u64,
     pub status: Status,
+    /// Explicit hold, distinct from an interrupted transfer that may restart automatically.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub paused_by_user: bool,
     pub category: Category,
     pub description: String,
     pub last_try: Option<String>,
@@ -421,6 +424,14 @@ pub struct Item {
     pub notices: Vec<String>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum PackagePriority {
+    High,
+    #[default]
+    Normal,
+    Low,
+}
+
 /// A Link grabber package, as each of its downloads keeps it (#37).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PackageTag {
@@ -431,6 +442,8 @@ pub struct PackageTag {
     pub extract: bool,
     /// Then move them to the Recycle Bin (the Trash).
     pub delete_after: bool,
+    #[serde(default)]
+    pub priority: PackagePriority,
     /// The archives' password, typed in Link grabber: memory only, never written to disk.
     #[serde(skip)]
     pub password: Option<String>,
@@ -703,6 +716,7 @@ impl Item {
             gallery: None,
             log: Vec::new(),
             name_from_url: false,
+            paused_by_user: false,
             package: None,
             server: None,
             direct: false,
@@ -800,6 +814,7 @@ impl Item {
                 // In the interface language; the engine's English when it gave no failure.
                 self.error = s.failure.as_ref().map(crate::errors::describe).or(s.error);
                 if status == Status::Complete {
+                    self.paused_by_user = false;
                     self.downloaded = self.size.unwrap_or(self.downloaded);
                 }
                 // A video and its subtitles (#68), marked as downloaded from the web once

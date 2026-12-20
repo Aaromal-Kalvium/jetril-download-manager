@@ -1,4 +1,6 @@
 use super::*;
+#[path = "jetril_packages.rs"]
+mod packages;
 #[test]
 fn shared_adapter_budget() {
     let mut d = Dashboard::default();
@@ -455,6 +457,7 @@ pub(super) struct Dashboard {
     expanded: std::collections::BTreeSet<u64>,
     marked: std::collections::BTreeSet<u64>,
     removing: Vec<u64>,
+    package_editor: Option<packages::Editor>,
     pub advanced: bool,
     pub bytes: std::collections::HashMap<u64, Counts>,
     filter: usize,
@@ -1002,6 +1005,11 @@ impl Dashboard {
                     }
                 });
                 let mut summary = format!("{done} / {count} complete");
+                match tag.priority {
+                    model::PackagePriority::High => summary.push_str("   High priority"),
+                    model::PackagePriority::Low => summary.push_str("   Low priority"),
+                    model::PackagePriority::Normal => {}
+                }
                 if filtered {
                     summary.push_str(" (filtered)");
                 }
@@ -1081,6 +1089,13 @@ impl Dashboard {
                                 "Start package"
                             },
                         );
+                    }
+                    if ui
+                        .button("Package settings")
+                        .on_hover_text("Edit the entire package, including hidden files")
+                        .clicked()
+                    {
+                        self.package_editor = Some(packages::Editor::new(tag));
                     }
                     if ui
                         .link(if open {
@@ -1181,18 +1196,16 @@ impl App {
                 continue;
             }
             self.dashboard.rebinding.remove(&id);
-            if self
-                .item(id)
-                .is_some_and(|i| matches!(i.status, Status::Stopped | Status::Error))
-                && !self.stopped_by_hand.contains(&id)
-            {
+            if self.item(id).is_some_and(|i| {
+                matches!(i.status, Status::Stopped | Status::Error) && !i.paused_by_user
+            }) {
                 self.dashboard.notice = "Connection available. Resuming download.".into();
                 self.start(id, false);
             }
         }
         let mut changes = vec![];
         for i in self.items.iter().filter(|i| i.live.is_some()) {
-            if self.dashboard.rebinding.contains(&i.id) || self.stopped_by_hand.contains(&i.id) {
+            if self.dashboard.rebinding.contains(&i.id) || i.paused_by_user {
                 continue;
             }
             let Some((names, _)) = self.dashboard.bytes.get(&i.id) else {
@@ -1284,6 +1297,7 @@ impl App {
         let search_id = egui::Id::unique("dashboard-search");
         if !self.dashboard.adding
             && self.dashboard.removing.is_empty()
+            && self.dashboard.package_editor.is_none()
             && !ui.memory(|m| m.has_focus(search_id))
         {
             let pasted = ui.input_mut(|i| {
@@ -1543,7 +1557,7 @@ impl App {
                             .items
                             .iter()
                             .filter(|i| matches!(i.status, Status::Queued | Status::Stopped))
-                            .all(|i| self.stopped_by_hand.contains(&i.id));
+                            .all(|i| i.paused_by_user);
                     if ui
                         .add_enabled(
                             running || counts[2] > 0,
@@ -1843,6 +1857,9 @@ impl App {
                                     }
                                     act("Properties", Cmd::Properties);
                                     act("Folder", Cmd::OpenFolder);
+                                    if !nested && let Some(tag)=&i.package && ui.button("Package settings").clicked(){
+                                        self.dashboard.package_editor=Some(packages::Editor::new(tag));
+                                    }
                                     if i.live.is_none() && ui.button("Remove").clicked(){self.dashboard.removing=vec![i.id];}
                                     if ui.button("Speed graph").clicked(){self.dashboard.graph=Some(i.id);}
                                     if i.live.is_some() && ui.button("Progress").clicked(){detail=Some(i.id);}
@@ -2139,6 +2156,11 @@ impl App {
                 self.dropped(links, &ctx);
             } else if cancel || modal.should_close() {
                 self.dashboard.adding = false;
+            }
+        }
+        if let Some(mut editor) = self.dashboard.package_editor.take() {
+            if editor.show(self, &ctx, area) {
+                self.dashboard.package_editor = Some(editor);
             }
         }
         if let Some((ids, resume)) = transfer {

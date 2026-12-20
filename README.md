@@ -1,22 +1,26 @@
-# Jetril for Windows - Preview 20 development
+# Jetril for Windows - Preview 21 development
 
 Jetril is an independent fork of [Mister Download Manager](https://github.com/anefzaoui/misterdownloadmanager). It can split a supported file across Wi-Fi, Ethernet and USB tethering. One connection is enough for ordinary downloads. The server must support byte ranges for bonding, and combining connections can be slower on some networks.
 
 **Modified 19 December 2026.** This source snapshot packages the 0.5.2-based Jetril changes, including the Windows dashboard, multi-adapter range scheduling, adapter budgets, persistent transfer graphs, Link Grabber recovery, page import and a local signed update flow. See [Changes and licensing](NOTICE.md). Original credits and warranty notices remain in place.
 
-## Using the Preview 20 workspace
+## Using the Preview 21 workspace
 
-Paste a batch with **Ctrl+V** and review the links in Link Grabber. Expand a package to select individual files. Use **Pause package** for that group, or **Pause shown** when a filter limits the list. **Pause file** and **Resume file** control a single part in an expanded package. Starting the queue keeps manual pauses in place during the session. **Pause all** affects the entire queue. When every pending file is paused, **Resume all** releases those pauses.
+Paste a batch with **Ctrl+V** and review the links in Link Grabber. Expand a package to select individual files. Use **Pause package** for that group, or **Pause shown** when a filter limits the list. **Pause file** and **Resume file** control a single part in an expanded package. Manual pauses survive restarting Jetril once the queue has been saved. Older profiles do not distinguish interrupted transfers from manual pauses. **Pause all** affects the entire queue. When every pending file is paused, **Resume all** releases those pauses.
 
 Open Settings to configure network bonding, destination folders and browser integration. Narrow windows use tabs in place of the settings sidebar.
 
-## Earlier release (Preview 14)
+Open **Package settings** to rename a group, set High, Normal or Low priority, and choose whether to extract future archives. Equal priorities keep their queue order. Priority controls the next available slot and leaves active transfers alone. Recycling is optional and follows successful extraction. Passwords stay in memory only.
 
-The downloads below predate the Preview 20 interface.
+Choose an existing folder before any part starts. Jetril rejects conflicting names and keeps the original package intact. Changes apply to the entire package even if search hides some files.
 
-[Windows x64 Setup](https://github.com/Aaromal-Kalvium/jetril-download-manager/releases/download/preview-14/Jetril-Preview-14-Windows-x64-Setup.exe) | [Portable ZIP](https://github.com/Aaromal-Kalvium/jetril-download-manager/releases/download/preview-14/Jetril-Preview-14-Windows-x64-Portable.zip) | [Source and checksums](https://github.com/Aaromal-Kalvium/jetril-download-manager/releases/tag/preview-14)
+## Published Windows build (Preview 20)
 
-Preview 14 is a test build without a publicly trusted Windows signature. Read the [open dependency findings](VULNERABILITIES.md) and verify SHA256SUMS.txt before use. Setup installs for the current user. For portable use, extract the entire ZIP to a writable folder and keep data beside Jetril.exe. Keep a backup of existing profiles before upgrading. Previous batch reviews can be imported. Older versions cannot read reviews saved in this preview.
+The downloads below predate the Preview 21 package editor and saved manual pauses.
+
+[Windows x64 Setup](https://github.com/Aaromal-Kalvium/jetril-download-manager/releases/download/preview-20/Jetril-Preview-20-Windows-x64-Setup.exe) | [Portable ZIP](https://github.com/Aaromal-Kalvium/jetril-download-manager/releases/download/preview-20/Jetril-Preview-20-Windows-x64-Portable.zip) | [Source and checksums](https://github.com/Aaromal-Kalvium/jetril-download-manager/releases/tag/preview-20)
+
+Preview 20 is a test build without a publicly trusted Windows signature. Read the [open dependency findings](VULNERABILITIES.md) and verify SHA256SUMS.txt before use. Setup installs for the current user. For portable use, extract the entire ZIP to a writable folder and keep data beside Jetril.exe. Keep a backup of existing profiles before upgrading. Previous batch reviews can be imported. Older versions cannot read reviews saved in this preview.
 
 ## Review a batch
 

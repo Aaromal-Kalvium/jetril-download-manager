@@ -9900,14 +9900,17 @@ fn live_package_pause() {
     let click = |app: &mut App, label: &str| {
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400., 1100.));
         let mut frame = |events| {
-            ctx.run_ui(
+            let mut output = ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(screen),
                     events,
                     ..Default::default()
                 },
                 |ui| app.jetril_home(ui, screen),
-            )
+            );
+            // This headless test inspects shapes without a renderer to consume texture changes.
+            output.textures_delta.clear();
+            output
         };
         let _ = frame(vec![]);
         let out = frame(vec![]);

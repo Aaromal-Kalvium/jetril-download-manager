@@ -1,10 +1,17 @@
-# Jetril for Windows - Preview 21 development
+# Jetril for Windows - Preview 22 development
 
 Jetril is an independent fork of [Mister Download Manager](https://github.com/anefzaoui/misterdownloadmanager). It can split a supported file across Wi-Fi, Ethernet and USB tethering. One connection is enough for ordinary downloads. The server must support byte ranges for bonding, and combining connections can be slower on some networks.
 
-**Modified 19 December 2026.** This source snapshot packages the 0.5.2-based Jetril changes, including the Windows dashboard, multi-adapter range scheduling, adapter budgets, persistent transfer graphs, Link Grabber recovery, page import and a local signed update flow. See [Changes and licensing](NOTICE.md). Original credits and warranty notices remain in place.
+**Modified 20 December 2026.** This source snapshot packages the 0.5.2-based Jetril changes, including the Windows dashboard, multi-adapter range scheduling, adapter budgets, persistent transfer graphs, Link Grabber recovery, page import and a local signed update flow. See [Changes and licensing](NOTICE.md). Original credits and warranty notices remain in place.
 
-## Using the Preview 21 workspace
+## Recovering a download in Preview 22
+
+- If a server keeps ignoring range requests, Jetril can read the whole file on the unlimited primary connection. This can use as much data as downloading the file again. It checks saved bytes against the response and writes only missing portions. If interrupted during this check, the previous checkpoint stays in place.
+- For a failed HTTP download, choose **Refresh link**, replace the address in File Properties and resume. Use a link to the same file. Jetril checks the full replacement against the partial file and verifies any expected checksum before completion. Changing hosts clears the old browser credentials. This recovery path requires a full HTTP GET response with a known matching length.
+- A running queue retries temporary failures after 30, 60, 120, 240 and then 300 seconds, subject to the queue retry limit. Access, integrity and file errors that need attention wait for manual action.
+- In Link Grabber, **Import trusted SHA256SUMS** takes a checksum list from a source you trust. Review possible mirrors and conflicting sizes before queuing. Matching expected hashes are hints until the files are verified. Nothing is merged or discarded automatically.
+
+## Managing packages
 
 Paste a batch with **Ctrl+V** and review the links in Link Grabber. Expand a package to select individual files. Use **Pause package** for that group, or **Pause shown** when a filter limits the list. **Pause file** and **Resume file** control a single part in an expanded package. Manual pauses survive restarting Jetril once the queue has been saved. Older profiles do not distinguish interrupted transfers from manual pauses. **Pause all** affects the entire queue. When every pending file is paused, **Resume all** releases those pauses.
 

@@ -1736,142 +1736,267 @@ impl App {
             }
         }
         if !inspector_only {
-            ScrollArea::vertical().auto_shrink([false,false]).id_salt(("transfers",self.dashboard.filter)).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                if items.is_empty() && empty_queue(ui,self.items.is_empty()) {
-                    if self.items.is_empty(){self.dashboard.paste_links(&crate::clipboard_text().unwrap_or_default());}
-                    else{self.dashboard.filter=0;self.dashboard.search.clear();}
-                }
-                    for group in package_rows(&items) {
-                        if group.len()>1 {
-                            let filtered=self.dashboard.filter!=0 || !search.is_empty();
-                            let open=ui.push_id(("package",group[0].id),|ui|self.dashboard.package_header(ui,&group,&mut transfer,filtered)).inner;
-                            if !open {continue;}
-                        }
-                        let nested=group.len()>1;
-                        for i in group {
-                        ui.push_id(i.id, |ui| {
-                            let row=|ui:&mut Ui| {
-                            Frame::new().fill(if Some(i.id)==focus {tone(0x1e2636,0xf0f5ff)}else{canvas()}).corner_radius(6).inner_margin(9).show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.horizontal(|ui|{
-                                let mut marked=self.dashboard.marked.contains(&i.id);
-                                if ui.add(egui::Checkbox::new(&mut marked,"")).on_hover_text("Select file").changed(){
-                                    if marked {self.dashboard.marked.insert(i.id);}else{self.dashboard.marked.remove(&i.id);}
-                                }
-                                if ui
-                                    .add(
-                                        egui::Label::new(
-                                            RichText::new(&i.file_name).font(font("Heading",15.)),
-                                        )
-                                        .truncate()
-                                        .sense(egui::Sense::click()),
-                                    )
-                                    .on_hover_text(&i.file_name)
-                                    .clicked()
-                                {
-                                    focus = Some(i.id);
-                                }
-                                });
-                                let size = i
-                                    .size
-                                    .map(model::size)
-                                    .unwrap_or_else(|| "unknown size".into());
-                                let status = match i.status {
-                                    Status::Error => "Failed",
-                                    Status::Stopped => "Paused",
-                                    Status::Downloading => "Downloading",
-                                    Status::Queued => "Queued",
-                                    Status::Complete => "Completed",
-                                };
-                                let mut info = if i.downloaded==0 && i.size.is_none(){String::new()}else{format!("{} / {size}", model::size(i.downloaded))};
-                                if i.live.is_some() {
-                                    info.push_str(&format!(
-                                        "    {}/s",
-                                        model::size(i.rate() as u64)
-                                    ));
-                                }
-                                let progress=i.size.filter(|n|*n>0).map(|n|(i.downloaded as f32/n as f32).min(1.0));
-                                if let Some(p)=progress {info.push_str(&format!("    {:.1}%",p*100.0));}
-                                ui.horizontal_wrapped(|ui|{
-                                    let color=match i.status{Status::Error=>crate::theme::colors().error,Status::Complete=>tone(0x78d6b0,0x007349), Status::Downloading=>accent(),_=>muted()};
-                                    ui.colored_label(color,status);
-                                    ui.label(RichText::new(info).font(font("Numbers",12.0)).color(muted()));
-                                });
-                                if let Some(ratio)=progress {
-                                    let (bar,_)=ui.allocate_exact_size(egui::vec2(ui.available_width(),7.0),egui::Sense::hover());
-                                    ui.painter().rect_filled(bar,4,rule());
-                                    let mut part=bar;part.max.x=part.min.x+bar.width()*ratio;
-                                    ui.painter().rect_filled(part,4,lane_color(0));
-                                    if let Some((_,counts))=self.dashboard.bytes.get(&i.id){
-                                        let values:Vec<_>=counts.iter().map(|c|c.load(Ordering::Relaxed)).collect();
-                                        let total=values.iter().sum::<u64>().max(1) as f32;
-                                        let width=part.width();
-                                        for (n,v) in values.iter().enumerate(){
-                                            part.max.x=part.min.x+width*(*v as f32/total);
-                                            if *v>0{ui.painter().rect_filled(part,2,lane_color(n));}
-                                            part.min.x=part.max.x;
-                                        }
-                                    }
-                                }
-                                if !split && Some(i.id)==focus {chunk_map(ui,i,self.dashboard.bytes.get(&i.id));}
-                                if let Some(error) =
-                                    i.error.as_ref().filter(|_| i.status == Status::Error)
-                                {
-                                    ui.colored_label(crate::theme::colors().error, error);
-                                    if error.contains("403") {
-                                        ui.label("The site refused access. Check the link on the source site or refresh it here.");
-                                    }
-                                }
-                                if nested && matches!(i.status, Status::Downloading | Status::Queued | Status::Stopped) {
-                                    let resume = i.status == Status::Stopped;
-                                    if ui.small_button(if resume { "Resume file" } else { "Pause file" }).clicked() {
-                                        transfer = Some((vec![i.id], resume));
-                                    }
-                                }
-                                if Some(i.id)==focus {
-                                ui.horizontal_wrapped(|ui| {
-                                    let mut act = |label: &str, cmd| {
-                                        if ui.button(label).clicked() {
-                                            focus = Some(i.id);
-                                            command = Some((cmd, focus));
-                                        }
-                                    };
-                                    if !nested && i.live.is_some() {
-                                        act("Pause", Cmd::Stop);
-                                    } else if (!nested || i.status == Status::Error) && i.can_start() {
-                                        act(
-                                            if i.status == Status::Error {
-                                                "Retry"
-                                            } else if i.downloaded==0 { "Start" } else {
-                                                "Resume"
-                                            },
-                                            Cmd::Resume,
-                                        );
-                                    }
-                                    if i.status == Status::Error && i.torrent.is_none() {
-                                        act("Refresh link", Cmd::RefreshAddress);
-                                    }
-                                    if i.torrent.is_some() {
-                                        act("Files", Cmd::TorrentFiles);
-                                    }
-                                    act("Properties", Cmd::Properties);
-                                    act("Folder", Cmd::OpenFolder);
-                                    if !nested && let Some(tag)=&i.package && ui.button("Package settings").clicked(){
-                                        self.dashboard.package_editor=Some(packages::Editor::new(tag));
-                                    }
-                                    if i.live.is_none() && ui.button("Remove").clicked(){self.dashboard.removing=vec![i.id];}
-                                    if ui.button("Speed graph").clicked(){self.dashboard.graph=Some(i.id);}
-                                    if i.live.is_some() && ui.button("Progress").clicked(){detail=Some(i.id);}
-                                });
-                                }
-                            });
-                            };
-                            if nested {ui.indent(("part",i.id),row);}else{let mut row=row;row(ui);}
-                        });
+            ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .id_salt(("transfers", self.dashboard.filter))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    if items.is_empty() && empty_queue(ui, self.items.is_empty()) {
+                        if self.items.is_empty() {
+                            self.dashboard
+                                .paste_links(&crate::clipboard_text().unwrap_or_default());
+                        } else {
+                            self.dashboard.filter = 0;
+                            self.dashboard.search.clear();
                         }
                     }
-            });
+                    for group in package_rows(&items) {
+                        if group.len() > 1 {
+                            let filtered = self.dashboard.filter != 0 || !search.is_empty();
+                            let open = ui
+                                .push_id(("package", group[0].id), |ui| {
+                                    self.dashboard.package_header(
+                                        ui,
+                                        &group,
+                                        &mut transfer,
+                                        filtered,
+                                    )
+                                })
+                                .inner;
+                            if !open {
+                                continue;
+                            }
+                        }
+                        let nested = group.len() > 1;
+                        for i in group {
+                            ui.push_id(i.id, |ui| {
+                                let row = |ui: &mut Ui| {
+                                    Frame::new()
+                                        .fill(if Some(i.id) == focus {
+                                            tone(0x1e2636, 0xf0f5ff)
+                                        } else {
+                                            canvas()
+                                        })
+                                        .corner_radius(6)
+                                        .inner_margin(9)
+                                        .show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            ui.horizontal(|ui| {
+                                                let mut marked =
+                                                    self.dashboard.marked.contains(&i.id);
+                                                if ui
+                                                    .add(egui::Checkbox::new(&mut marked, ""))
+                                                    .on_hover_text("Select file")
+                                                    .changed()
+                                                {
+                                                    if marked {
+                                                        self.dashboard.marked.insert(i.id);
+                                                    } else {
+                                                        self.dashboard.marked.remove(&i.id);
+                                                    }
+                                                }
+                                                if ui
+                                                    .add(
+                                                        egui::Label::new(
+                                                            RichText::new(&i.file_name)
+                                                                .font(font("Heading", 15.)),
+                                                        )
+                                                        .truncate()
+                                                        .sense(egui::Sense::click()),
+                                                    )
+                                                    .on_hover_text(&i.file_name)
+                                                    .clicked()
+                                                {
+                                                    focus = Some(i.id);
+                                                }
+                                            });
+                                            let size = i
+                                                .size
+                                                .map(model::size)
+                                                .unwrap_or_else(|| "unknown size".into());
+                                            let status = match i.status {
+                                                Status::Error => "Failed",
+                                                Status::Stopped => "Paused",
+                                                Status::Downloading => "Downloading",
+                                                Status::Queued => "Queued",
+                                                Status::Complete => "Completed",
+                                            };
+                                            let mut info = if i.downloaded == 0 && i.size.is_none()
+                                            {
+                                                String::new()
+                                            } else {
+                                                format!("{} / {size}", model::size(i.downloaded))
+                                            };
+                                            if i.live.is_some() {
+                                                info.push_str(&format!(
+                                                    "    {}/s",
+                                                    model::size(i.rate() as u64)
+                                                ));
+                                            }
+                                            let progress = i
+                                                .size
+                                                .filter(|n| *n > 0)
+                                                .map(|n| (i.downloaded as f32 / n as f32).min(1.0));
+                                            if let Some(p) = progress {
+                                                info.push_str(&format!("    {:.1}%", p * 100.0));
+                                            }
+                                            ui.horizontal_wrapped(|ui| {
+                                                let color = match i.status {
+                                                    Status::Error => crate::theme::colors().error,
+                                                    Status::Complete => tone(0x78d6b0, 0x007349),
+                                                    Status::Downloading => accent(),
+                                                    _ => muted(),
+                                                };
+                                                ui.colored_label(color, status);
+                                                ui.label(
+                                                    RichText::new(info)
+                                                        .font(font("Numbers", 12.0))
+                                                        .color(muted()),
+                                                );
+                                            });
+                                            if let Some(ratio) = progress {
+                                                let (bar, _) = ui.allocate_exact_size(
+                                                    egui::vec2(ui.available_width(), 7.0),
+                                                    egui::Sense::hover(),
+                                                );
+                                                ui.painter().rect_filled(bar, 4, rule());
+                                                let mut part = bar;
+                                                part.max.x = part.min.x + bar.width() * ratio;
+                                                ui.painter().rect_filled(part, 4, lane_color(0));
+                                                if let Some((_, counts)) =
+                                                    self.dashboard.bytes.get(&i.id)
+                                                {
+                                                    let values: Vec<_> = counts
+                                                        .iter()
+                                                        .map(|c| c.load(Ordering::Relaxed))
+                                                        .collect();
+                                                    let total =
+                                                        values.iter().sum::<u64>().max(1) as f32;
+                                                    let width = part.width();
+                                                    for (n, v) in values.iter().enumerate() {
+                                                        part.max.x = part.min.x
+                                                            + width * (*v as f32 / total);
+                                                        if *v > 0 {
+                                                            ui.painter().rect_filled(
+                                                                part,
+                                                                2,
+                                                                lane_color(n),
+                                                            );
+                                                        }
+                                                        part.min.x = part.max.x;
+                                                    }
+                                                }
+                                            }
+                                            if !split && Some(i.id) == focus {
+                                                chunk_map(ui, i, self.dashboard.bytes.get(&i.id));
+                                            }
+                                            if let Some(error) = i
+                                                .error
+                                                .as_ref()
+                                                .filter(|_| i.status == Status::Error)
+                                            {
+                                                ui.colored_label(
+                                                    crate::theme::colors().error,
+                                                    error,
+                                                );
+                                                if let Some(reason) = i.recovery {
+                                                    ui.label(reason.message());
+                                                } else if let Some(left) = Self::retry_seconds(
+                                                    i,
+                                                    &self.failures,
+                                                    &self.queues,
+                                                ) {
+                                                    minor(ui, format!("Retry in about {left} s"));
+                                                }
+                                            }
+                                            if nested
+                                                && matches!(
+                                                    i.status,
+                                                    Status::Downloading
+                                                        | Status::Queued
+                                                        | Status::Stopped
+                                                )
+                                            {
+                                                let resume = i.status == Status::Stopped;
+                                                if ui
+                                                    .small_button(if resume {
+                                                        "Resume file"
+                                                    } else {
+                                                        "Pause file"
+                                                    })
+                                                    .clicked()
+                                                {
+                                                    transfer = Some((vec![i.id], resume));
+                                                }
+                                            }
+                                            if Some(i.id) == focus {
+                                                ui.horizontal_wrapped(|ui| {
+                                                    let mut act = |label: &str, cmd| {
+                                                        if ui.button(label).clicked() {
+                                                            focus = Some(i.id);
+                                                            command = Some((cmd, focus));
+                                                        }
+                                                    };
+                                                    if !nested && i.live.is_some() {
+                                                        act("Pause", Cmd::Stop);
+                                                    } else if (!nested || i.status == Status::Error)
+                                                        && i.can_start()
+                                                    {
+                                                        act(
+                                                            if i.status == Status::Error {
+                                                                "Retry"
+                                                            } else if i.downloaded == 0 {
+                                                                "Start"
+                                                            } else {
+                                                                "Resume"
+                                                            },
+                                                            Cmd::Resume,
+                                                        );
+                                                    }
+                                                    if i.status == Status::Error
+                                                        && i.torrent.is_none()
+                                                    {
+                                                        act("Refresh link", Cmd::RefreshAddress);
+                                                    }
+                                                    if i.torrent.is_some() {
+                                                        act("Files", Cmd::TorrentFiles);
+                                                    }
+                                                    act("Properties", Cmd::Properties);
+                                                    act("Folder", Cmd::OpenFolder);
+                                                    if !nested
+                                                        && let Some(tag) = &i.package
+                                                        && ui.button("Package settings").clicked()
+                                                    {
+                                                        self.dashboard.package_editor =
+                                                            Some(packages::Editor::new(tag));
+                                                    }
+                                                    if i.live.is_none()
+                                                        && ui.button("Remove").clicked()
+                                                    {
+                                                        self.dashboard.removing = vec![i.id];
+                                                    }
+                                                    if ui.button("Speed graph").clicked() {
+                                                        self.dashboard.graph = Some(i.id);
+                                                    }
+                                                    if i.live.is_some()
+                                                        && ui.button("Progress").clicked()
+                                                    {
+                                                        detail = Some(i.id);
+                                                    }
+                                                });
+                                            }
+                                        });
+                                };
+                                if nested {
+                                    ui.indent(("part", i.id), row);
+                                } else {
+                                    let mut row = row;
+                                    row(ui);
+                                }
+                            });
+                        }
+                    }
+                });
         }
         if split || inspector_only {
             let bounds = if split {

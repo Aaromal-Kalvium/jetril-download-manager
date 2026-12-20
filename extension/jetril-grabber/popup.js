@@ -117,15 +117,15 @@ el("send").onclick = async () => {
       sentBatch = links.join("\r\n");
       note = "Sent " + links.length + " to Jetril for review.";
     } else if (reply?.status === "upgrade") {
-      note = "Exit the older app and open Jetril Preview 15.";
+      note = "Exit the older app and open Jetril Preview 23.";
     } else if (["invalid", "rejected"].includes(reply?.status)) {
       note = "Batch rejected. Check the links or copy them.";
     } else if (reply?.status === "offline") {
-      note = "Open Jetril Preview 15 and try again.";
+      note = "Open Jetril Preview 23 and try again.";
     }
   } catch (err) {
     if (/not found|forbidden|failed to start/i.test(err.message)) {
-      note = "Install Jetril Preview 15 or use Copy links.";
+      note = "Install Jetril Preview 23 or use Copy links.";
     }
   } finally {
     sending = false;

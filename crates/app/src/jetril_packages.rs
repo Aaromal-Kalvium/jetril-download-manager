@@ -10,6 +10,7 @@ pub(super) struct Editor {
     priority: PackagePriority,
     extract: bool,
     recycle: bool,
+    password: String,
     folder: Option<PathBuf>,
     error: Option<String>,
 }
@@ -22,6 +23,7 @@ impl Editor {
             priority: tag.priority,
             extract: tag.extract,
             recycle: tag.delete_after,
+            password: tag.password.clone().unwrap_or_default(),
             folder: None,
             error: None,
         }
@@ -104,6 +106,7 @@ impl Editor {
             tag.name = name.to_owned();
             tag.priority = self.priority;
             tag.extract = self.extract;
+            tag.password = (!self.password.is_empty()).then(|| self.password.clone());
             tag.delete_after = self.extract && self.recycle;
         }
         Ok(())
@@ -202,6 +205,14 @@ impl Editor {
                         );
                         ui.add_space(8.);
                         ui.checkbox(&mut self.extract, "Extract archives as they finish");
+                        ui.label("Archive password");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.password)
+                                .password(true)
+                                .hint_text("Ask when needed")
+                                .desired_width(f32::INFINITY),
+                        );
+                        minor(ui, "Used for this package during this session only.");
                         if self.extract {
                             ui.checkbox(
                                 &mut self.recycle,

@@ -933,6 +933,38 @@ fn packages_preserve_order_and_identity() {
     );
 }
 
+fn failed_files(files: &[&Item]) -> Vec<u64> {
+    files
+        .iter()
+        .filter(|i| i.status == Status::Error && i.can_start())
+        .map(|i| i.id)
+        .collect()
+}
+
+#[test]
+fn retry_only_targets_failed_members() {
+    let items: Vec<_> = [
+        Status::Complete,
+        Status::Stopped,
+        Status::Error,
+        Status::Queued,
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(id, status)| {
+        let mut item = Item::new(
+            id as u64,
+            "https://example.org/test".parse().unwrap(),
+            "test".into(),
+            Category::of("test"),
+        );
+        item.status = status;
+        item
+    })
+    .collect();
+    assert_eq!(failed_files(&items.iter().collect::<Vec<_>>()), [2]);
+}
+
 type TransferAction = Option<(Vec<u64>, bool)>;
 
 impl Dashboard {
@@ -1089,6 +1121,9 @@ impl Dashboard {
                                 "Start package"
                             },
                         );
+                    }
+                    if errors>0 && ui.button(format!("Retry failed ({errors})")).on_hover_text("Retry only failed files shown in this package. Paused files stay paused.").clicked() {
+                        *action=Some((failed_files(files),true));
                     }
                     if ui
                         .button("Package settings")
@@ -1430,6 +1465,17 @@ impl App {
                             ui.close();
                         }
                     }
+                    #[cfg(windows)]
+                    if ui
+                        .checkbox(&mut self.settings.update_check, "Check GitHub daily")
+                        .on_hover_text(
+                            "Ask before downloading or installing a signed Jetril preview.",
+                        )
+                        .changed()
+                    {
+                        self.dirty = true;
+                        self.update_checked_this_run = None;
+                    }
                     if ui.button("Jetril releases").clicked() {
                         crate::launch::open(format!("{}/releases", crate::help::REPO));
                         ui.close();
@@ -1498,7 +1544,7 @@ impl App {
                         ui,
                         format!("Jetril   ·   Preview {}", super::preview::VERSION.trim()),
                     );
-                    if super::preview::pending() && ui.link("Update available").clicked() {
+                    if super::preview::pending() && ui.link("Check staged update").clicked() {
                         command = Some((Cmd::CheckUpdates, None));
                     }
                 });
@@ -1960,6 +2006,14 @@ impl App {
                                                     }
                                                     if i.torrent.is_some() {
                                                         act("Files", Cmd::TorrentFiles);
+                                                    }
+                                                    if i.status == Status::Complete
+                                                        && crate::extractq::archive_name(
+                                                            &i.file_name,
+                                                        )
+                                                        && !self.extracts.extracting(i.id)
+                                                    {
+                                                        act("Extract", Cmd::Extract);
                                                     }
                                                     act("Properties", Cmd::Properties);
                                                     act("Folder", Cmd::OpenFolder);

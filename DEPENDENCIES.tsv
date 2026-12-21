@@ -133,7 +133,7 @@ displaydoc	0.2.7	MIT OR Apache-2.0	registry+https://github.com/rust-lang/crates.
 document-features	0.2.12	MIT OR Apache-2.0	registry+https://github.com/rust-lang/crates.io-index
 dontfrag	1.0.1	MIT OR Apache-2.0	registry+https://github.com/rust-lang/crates.io-index
 dpi	0.1.2	Apache-2.0 AND MIT	registry+https://github.com/rust-lang/crates.io-index
-drag	2.1.1	Apache-2.0 OR MIT	registry+https://github.com/rust-lang/crates.io-index
+drag	2.1.1	Apache-2.0 OR MIT	vendor/drag-windows (crates.io 2.1.1)
 dunce	1.0.5	CC0-1.0 OR MIT-0 OR Apache-2.0	registry+https://github.com/rust-lang/crates.io-index
 dyn-clone	1.0.20	MIT OR Apache-2.0	registry+https://github.com/rust-lang/crates.io-index
 ecolor	0.37.0	MIT OR Apache-2.0	git+https://github.com/anefzaoui/egui.git?rev=d110a3ccf2f1710f3e67db3f910b18003732c1df#d110a3ccf2f1710f3e67db3f910b18003732c1df

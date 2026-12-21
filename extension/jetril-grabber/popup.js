@@ -12,7 +12,7 @@ let sending = false;
 let sentBatch = "";
 function classify(item) {
   const ext = item.name.match(/\.([a-z0-9]{1,7})$/i)?.[1].toLowerCase();
-  item.kind = item.magnet ? "Torrents" :
+  item.kind = item.magnet ? "Torrents" : /\.(?:7z|zip)\.\d{3}$/i.test(item.name) ? "Archives" :
     Object.keys(types).find(type => types[type].split(" ").includes(ext)) || "Other";
   item.tag = item.magnet ? "magnet" : ext || "link";
 }
@@ -117,15 +117,15 @@ el("send").onclick = async () => {
       sentBatch = links.join("\r\n");
       note = "Sent " + links.length + " to Jetril for review.";
     } else if (reply?.status === "upgrade") {
-      note = "Exit the older app and open Jetril Preview 23.";
+      note = "Exit the older app, install the latest Jetril version and try again.";
     } else if (["invalid", "rejected"].includes(reply?.status)) {
       note = "Batch rejected. Check the links or copy them.";
     } else if (reply?.status === "offline") {
-      note = "Open Jetril Preview 23 and try again.";
+      note = "Open Jetril and try again.";
     }
   } catch (err) {
     if (/not found|forbidden|failed to start/i.test(err.message)) {
-      note = "Install Jetril Preview 23 or use Copy links.";
+      note = "Install Jetril or use Copy links.";
     }
   } finally {
     sending = false;

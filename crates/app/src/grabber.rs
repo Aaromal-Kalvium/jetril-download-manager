@@ -234,6 +234,7 @@ pub struct Grabber {
     pub packages: Vec<Package>,
     pub links: Vec<Link>,
     source: String,
+    duplicates: usize,
     rows: winui::RowList,
     pub hide_pages: bool,
     /// The default folders (Options → Save to), as category_folder reads them.
@@ -682,6 +683,7 @@ impl Grabber {
             self.recovery_path = Some(path.to_owned());
         }
         self.current = links[0].pkg;
+        self.duplicates = 0;
         self.packages = packages;
         self.links = links;
         self.totals = totals.into_iter().collect();
@@ -699,6 +701,7 @@ impl Grabber {
             packages: Vec::new(),
             links: Vec::new(),
             source: String::new(),
+            duplicates: 0,
             rows: Default::default(),
             hide_pages,
             downloads,
@@ -744,6 +747,7 @@ impl Grabber {
                 url
             };
             if !seen.insert(address_key(&url)) {
+                self.duplicates += 1;
                 continue;
             }
             let name = mdm_engine::naming::sanitize(&mdm_engine::naming::file_name(None, &url));
@@ -943,10 +947,57 @@ impl Grabber {
         }
     }
 
+    // An opaque link may only reveal its archive name in Content-Disposition.
+    // Never move a file into or out of a package the user has customized.
+    fn regroup_volume(&mut self, index: usize) -> Option<(usize, usize)> {
+        let link = &self.links[index];
+        let from = link.pkg;
+        let untouched = |p: &Package| {
+            !p.folder_set
+                && !p.extract_set
+                && p.password.is_empty()
+                && p.prefix.is_empty()
+                && p.checks.is_empty()
+                && p.name == p.origin.name()
+                && p.delete == self.delete_default
+        };
+        if link.known
+            || !matches!(
+                self.packages[from].origin,
+                Origin::Various | Origin::Page(_)
+            )
+            || !untouched(&self.packages[from])
+        {
+            return None;
+        }
+        let v = mdm_extract::volume_key(&link.name)?;
+        if v.base.is_empty() || v.kind == mdm_extract::VolumeKind::RarOld && v.index == 1 {
+            return None;
+        }
+        let origin = Origin::Volumes {
+            host: link.url.host_str()?.to_ascii_lowercase(),
+            base: v.base,
+        };
+        if self
+            .packages
+            .iter()
+            .any(|p| p.origin.same(&origin) && !untouched(p))
+        {
+            return None;
+        }
+        let to = self.package_for(origin);
+        self.links[index].pkg = to;
+        if self.current == from && !self.links.iter().any(|l| l.pkg == from) {
+            self.current = to;
+        }
+        Some((from, to))
+    }
+
     /// Answers that came: the server's name and size, or why the link is no good.
     fn take_answers(&mut self) {
         let mut moved = std::collections::BTreeSet::new();
-        for l in &mut self.links {
+        let mut named_links = Vec::new();
+        for (index, l) in self.links.iter_mut().enumerate() {
             let Some(slot) = &l.check else { continue };
             let Some(answer) = slot.lock().unwrap().take() else {
                 continue;
@@ -959,6 +1010,7 @@ impl Grabber {
                     let named = mdm_engine::naming::sanitize(&info.file_name);
                     if !named.is_empty() && named != l.name {
                         l.name = named;
+                        named_links.push(index);
                         moved.insert(l.pkg);
                     }
                 }
@@ -976,6 +1028,12 @@ impl Grabber {
                     }
                     l.state = state;
                 }
+            }
+        }
+        for index in named_links {
+            if let Some((from, to)) = self.regroup_volume(index) {
+                moved.extend([from, to]);
+                self.rows = Default::default();
             }
         }
         for k in moved {
@@ -1065,12 +1123,22 @@ impl Grabber {
                     c.text,
                 );
                 let files = self.links.len();
-                let packages = self.packages.len();
+                let packages = self
+                    .links
+                    .iter()
+                    .map(|l| l.pkg)
+                    .collect::<std::collections::HashSet<_>>()
+                    .len();
+                let duplicates = if self.duplicates == 0 {
+                    String::new()
+                } else {
+                    format!("      {} duplicates skipped", self.duplicates)
+                };
                 winui::text_right(
                     &p,
                     o.x + 641.,
                     o.y + 26.,
-                    &format!("Packages   {packages}      Links   {files}"),
+                    &format!("{packages} packages      {files} links{duplicates}"),
                     c.muted,
                 );
                 let o = o + vec2(12., 36.);
@@ -2425,6 +2493,36 @@ mod tests {
         g.load_review(&path).unwrap();
         assert_eq!(g.totals[&key], 4);
     }
+    #[test]
+    fn server_filenames_group_only_untouched_packages() {
+        let mut g = grabber();
+        g.add(
+            ["1", "2", "3", "3"]
+                .iter()
+                .map(|v| link(&format!("https://example.org/{v}"), None))
+                .collect(),
+            String::new(),
+            |_| false,
+        );
+        assert_eq!(g.duplicates, 1);
+        for idx in 0..3 {
+            let answer = mdm_engine::ProbeInfo {
+                final_url: g.links[idx].url.clone(),
+                file_name: format!("movie.part{}.rar", idx + 1),
+                size: Some(20),
+                server: None,
+            };
+            g.checking(idx, Arc::new(Mutex::new(Some(Ok(answer)))));
+            if idx == 2 {
+                g.packages[0].folder_set = true;
+            }
+            g.take_answers();
+        }
+        assert_eq!(g.links[0].pkg, g.links[1].pkg);
+        assert_eq!(g.packages[g.links[0].pkg].name, "movie");
+        assert_eq!(g.links[2].pkg, 0);
+    }
+
     #[test]
     fn multipart_batches_keep_separate_packages() {
         let mut g = grabber();

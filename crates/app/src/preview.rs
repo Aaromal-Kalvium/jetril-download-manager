@@ -23,15 +23,15 @@ pub(super) fn pending() -> bool {
 }
 
 #[cfg(windows)]
-pub(super) fn check() -> std::io::Result<()> {
+pub(super) fn check(automatic: bool) -> std::io::Result<()> {
     use base64::Engine;
     use std::os::windows::process::CommandExt;
     let script = concat!(
         include_str!("../../../tools/install-preview.ps1"),
         r#"
 Add-Type -AssemblyName System.Windows.Forms
-try { $msg = Install-Preview $env:JETRIL_TARGET $env:JETRIL_VERSION $env:JETRIL_PUBLIC $env:JETRIL_PID }
-catch { $msg = $_.Exception.Message }
+try { $msg = Check-Preview $env:JETRIL_TARGET $env:JETRIL_VERSION $env:JETRIL_PUBLIC $env:JETRIL_PID ($env:JETRIL_AUTOMATIC -eq '1') }
+catch { if ($env:JETRIL_AUTOMATIC -eq '1') { return }; $msg = $_.Exception.Message }
 if ($msg) { [Windows.Forms.MessageBox]::Show($msg,'Jetril updates') | Out-Null }
 "#
     );
@@ -41,6 +41,7 @@ if ($msg) { [Windows.Forms.MessageBox]::Show($msg,'Jetril updates') | Out-Null }
     std::process::Command::new(shell)
         .args(["-NoProfile", "-STA", "-EncodedCommand"])
         .arg(base64::engine::general_purpose::STANDARD.encode(bytes))
+        .env("JETRIL_AUTOMATIC", if automatic { "1" } else { "0" })
         .env("JETRIL_TARGET", std::env::current_exe()?)
         .env("JETRIL_VERSION", VERSION.trim())
         .env("JETRIL_PID", std::process::id().to_string())

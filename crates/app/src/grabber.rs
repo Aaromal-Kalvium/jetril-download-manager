@@ -69,7 +69,11 @@ impl Origin {
     /// Where the link `url` named `name` (found on page `referer`) belongs.
     pub fn of(url: &Url, name: &str, referer: Option<&str>) -> Origin {
         let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
-        if let Some(v) = mdm_extract::volume_key(name) {
+        // Opaque host links can supply a volume name after #. Use the hint for
+        // grouping only, never as an instruction to rename or extract a file.
+        if let Some(v) =
+            mdm_extract::volume_key(name).or_else(|| mdm_extract::volume_key(&fragment_name(url)?))
+        {
             return Origin::Volumes { host, base: v.base };
         }
         if let Some(page) = referer.and_then(|r| Url::parse(r).ok())
@@ -384,13 +388,7 @@ impl Grabber {
             } else {
                 PathBuf::from(folder.trim())
             };
-            let part = key(&dir, &l.name).or_else(|| {
-                let hint = l.url.fragment()?;
-                if hint.contains(['/', '?', '#']) {
-                    return None;
-                }
-                key(&dir, hint)
-            });
+            let part = key(&dir, &l.name).or_else(|| key(&dir, &fragment_name(&l.url)?));
             if let Some((k, i)) = part {
                 let indices = sets.entry(k).or_default();
                 if !ready || (l.on && self.shows(l) && matches!(l.state, LinkState::Online)) {
@@ -2059,18 +2057,26 @@ impl Grabber {
     }
 }
 
-/// Two addresses for one file: the same but for case in the host, a default port or a
-/// `#fragment`.
-fn match_name(url: &Url, name: &str) -> String {
-    if let Some(hint) = url
-        .fragment()
-        .filter(|s| s.contains('.') && !s.contains(['/', '\\', '?', '=']))
+fn fragment_name(url: &Url) -> Option<String> {
+    let hint = url.fragment()?;
+    let lower = hint.to_ascii_lowercase();
+    if !hint.contains('.')
+        || hint.contains(['/', '\\', '?', '=', '#'])
+        || lower.contains("%2f")
+        || lower.contains("%5c")
     {
-        let mut file = url.clone();
-        file.set_path(hint);
-        return mdm_engine::naming::file_name(None, &file).to_ascii_lowercase();
+        return None;
     }
-    name.to_ascii_lowercase()
+    let mut file = url.clone();
+    file.set_path(hint);
+    Some(mdm_engine::naming::file_name(None, &file))
+}
+
+fn match_name(url: &Url, name: &str) -> String {
+    fragment_name(url)
+        .as_deref()
+        .unwrap_or(name)
+        .to_ascii_lowercase()
 }
 
 // Only rewrite ordinary HTTPS file shares. Keep folder links and signed queries intact.
@@ -2094,17 +2100,7 @@ fn file_share(mut url: Url) -> Url {
             let query = query.join("&");
             url.set_query(Some(&query));
         }
-        Some("github.com")
-            if url.query().is_none()
-                && path.len() >= 6
-                && path[3] == "blob"
-                && path[1..].iter().all(|v| !v.is_empty()) =>
-        {
-            let raw = format!("/{}/{}/raw/{}", path[1], path[2], path[4..].join("/"));
-            url.set_path(&raw);
-            url.set_fragment(None);
-        }
-        _ => {}
+        _ => return mdm_engine::sites::repository_file(&url).unwrap_or(url),
     }
     url
 }
@@ -2429,6 +2425,61 @@ mod tests {
         g.load_review(&path).unwrap();
         assert_eq!(g.totals[&key], 4);
     }
+    #[test]
+    fn multipart_batches_keep_separate_packages() {
+        let mut g = grabber();
+        let mut inputs = Vec::new();
+        for i in 1..=250 {
+            for series in ["Blue%20Sky", "İstanbul"] {
+                let key = inputs.len();
+                inputs.push(link(
+                    &format!("https://fuckingfast.co/{key:012}#{series}.part{i:03}.rar"),
+                    None,
+                ));
+            }
+        }
+        inputs.push(inputs[0].clone());
+        g.add(inputs, String::new(), |_| false);
+        assert_eq!(g.links.len(), 500);
+        assert_eq!(g.packages.len(), 2);
+        assert_eq!(g.packages[0].name, "Blue Sky");
+        assert_eq!(g.packages[1].name, "İstanbul");
+        assert!(g.gaps().is_empty());
+        assert!(g.packages.iter().all(|p| !p.extract));
+        for l in &mut g.links {
+            l.state = LinkState::Online;
+        }
+        g.tick_package(0);
+        let picked = g.picked();
+        assert_eq!(picked.len(), 1);
+        assert_eq!(picked[0].links.len(), 250);
+        assert_eq!(picked[0].name, "İstanbul");
+        assert!(
+            fragment_name(&Url::parse("https://example.org/id#a%2fb.part1.rar").unwrap()).is_none()
+        );
+    }
+
+    #[test]
+    fn public_archive_batch_groups_all_parts() {
+        let mut g = grabber();
+        let mut manifest = include_str!("../../engine/tests/live_archives.tsv").lines();
+        let rev = manifest.next().unwrap();
+        let inputs = manifest
+            .map(|row| {
+                let path = row.split('\t').next().unwrap();
+                link(
+                    &format!("https://github.com/adamhathcock/sharpcompress/blob/{rev}/{path}"),
+                    None,
+                )
+            })
+            .collect();
+        g.add(inputs, String::new(), |_| false);
+        assert_eq!(g.links.len(), 44);
+        assert_eq!(g.packages.len(), 7);
+        assert!(g.gaps().is_empty());
+        assert!(g.links.iter().all(|l| l.url.path().contains("/raw/")));
+    }
+
     #[test]
     fn archive_name_hints() {
         let mut g = Grabber::new(PathBuf::new(), vec![], true, false);

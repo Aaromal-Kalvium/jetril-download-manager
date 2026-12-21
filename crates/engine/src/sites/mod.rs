@@ -70,7 +70,50 @@ pub(crate) fn not_a_file(url: &Url) -> Option<Refusal> {
 /// The address to ask instead of `url`, when `url` is a site's link to a file rather than the
 /// file (a Drive viewer link → its download address). None: ask `url` itself.
 pub(crate) fn rewrite(url: &Url) -> Option<Url> {
-    gdrive::rewrite(url)
+    gdrive::rewrite(url).or_else(|| repository_file(url))
+}
+
+/// Same-origin public file pages. Never rewrite signed, credentialed or nonstandard URLs.
+pub fn repository_file(url: &Url) -> Option<Url> {
+    if url.scheme() != "https"
+        || url.port().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+    {
+        return None;
+    }
+    let mut path: Vec<_> = url.path().split('/').collect();
+    if path[1..].iter().any(|s| s.is_empty()) {
+        return None;
+    }
+    let (i, raw) = match url.host_str()? {
+        "github.com" => (3, "raw"),
+        "gitlab.com" => (
+            path.iter().position(|s| *s == "-").filter(|i| *i >= 3)? + 1,
+            "raw",
+        ),
+        "huggingface.co" => {
+            let start = if matches!(path[1], "datasets" | "spaces") {
+                2
+            } else {
+                1
+            };
+            (
+                (start + 1..=start + 2).find(|&i| path.get(i) == Some(&"blob"))?,
+                "resolve",
+            )
+        }
+        _ => return None,
+    };
+    if path.len() < i + 3 || path[i] != "blob" {
+        return None;
+    }
+    path[i] = raw;
+    let mut file = url.clone();
+    file.set_path(&path.join("/"));
+    file.set_fragment(None);
+    Some(file)
 }
 
 /// What the web page `page` (its first `PAGE_PEEK` bytes), answered 200 at `at`, says.
@@ -78,18 +121,27 @@ pub(crate) fn read_page(at: &Url, page: &[u8]) -> PageSays {
     if hosted_page(at) {
         let html = String::from_utf8_lossy(page);
         let mut found = None;
-        for tail in html.split("window.open(").skip(1) {
+        let buttons = crate::html::tags(&html, "a")
+            .chain(crate::html::tags(&html, "button"))
+            .filter_map(|(_, tag)| {
+                crate::html::attribute(tag, "data-download-url")
+                    .or_else(|| crate::html::attribute(tag, "data-file-url"))
+                    .or_else(|| crate::html::attribute(tag, "href"))
+            })
+            .filter_map(|value| at.join(crate::html::decode(&value).trim()).ok());
+        // Read literal targets only. Never execute page scripts or guess between files.
+        let literals = html.split("window.open(").skip(1).filter_map(|tail| {
             let arg = tail.trim_start();
             let Some(q @ ('"' | '\'')) = arg.chars().next() else {
-                continue;
+                return None;
             };
-            let Some((raw, end)) = arg[1..].split_once(q) else {
-                continue;
-            };
+            let (raw, end) = arg[1..].split_once(q)?;
             if !end.trim_start().starts_with([',', ')']) {
-                continue;
+                return None;
             }
-            let Ok(file) = Url::parse(raw) else { continue };
+            at.join(raw).ok()
+        });
+        for file in literals.chain(buttons) {
             let host = file.host_str().unwrap_or("");
             if file.scheme() == "https"
                 && file.port().is_none()
@@ -111,6 +163,42 @@ pub(crate) fn read_page(at: &Url, page: &[u8]) -> PageSays {
         return PageSays::Nothing;
     }
     gdrive::read_page(at, &String::from_utf8_lossy(page))
+}
+
+#[test]
+fn repository_file_pages() {
+    for (page, file) in [
+        (
+            "https://gitlab.com/team/group/repo/-/blob/main/dir/a%20b.zip#L8",
+            "https://gitlab.com/team/group/repo/-/raw/main/dir/a%20b.zip",
+        ),
+        (
+            "https://huggingface.co/org/model/blob/main/x.bin",
+            "https://huggingface.co/org/model/resolve/main/x.bin",
+        ),
+        (
+            "https://huggingface.co/datasets/team/data/blob/v1/a.parquet",
+            "https://huggingface.co/datasets/team/data/resolve/v1/a.parquet",
+        ),
+        (
+            "https://huggingface.co/bert/blob/main/config.json",
+            "https://huggingface.co/bert/resolve/main/config.json",
+        ),
+    ] {
+        let result = rewrite(&Url::parse(page).unwrap()).unwrap();
+        assert_eq!(result.as_str(), file);
+        assert!(rewrite(&result).is_none());
+    }
+    for value in [
+        "https://huggingface.co/",
+        "https://user@gitlab.com/a/b/-/blob/main/file",
+        "https://gitlab.com/a/b/-/tree/main/folder",
+        "https://huggingface.co.evil.test/org/model/blob/main/file",
+        "https://huggingface.co/org/repo/blob/main/file?token=1",
+        "https://gitlab.com/group/repo/-/blob/main",
+    ] {
+        assert!(rewrite(&Url::parse(value).unwrap()).is_none());
+    }
 }
 
 #[test]
@@ -178,7 +266,8 @@ pub fn page_files(base: &Url, page: &str) -> Vec<String> {
         .flat_map(|kind| crate::html::tags(page, kind))
         .map(|(_, tag)| (true, tag));
     for (embedded, tag) in links.chain(media) {
-        let explicit = crate::html::attribute(tag, "data-download-url");
+        let explicit = crate::html::attribute(tag, "data-download-url")
+            .or_else(|| crate::html::attribute(tag, "data-file-url"));
         let download = explicit.is_some();
         let Some(href) = explicit
             .or_else(|| {
@@ -211,6 +300,9 @@ pub fn page_files(base: &Url, page: &str) -> Vec<String> {
             || matches!(
                 ext,
                 "rar"
+                    | "safetensors"
+                    | "gguf"
+                    | "parquet"
                     | "zip"
                     | "7z"
                     | "gz"
@@ -441,6 +533,17 @@ fn public_file_button() {
     let page = br#"window.open("https://download.fuckingfast.co/dl/file?x=1")"#;
     assert!(matches!(read_page(&u, page), PageSays::Next(_)));
     assert!(expects_file(&u));
+    assert!(
+        matches!(read_page(&u,br#"<button data-file-url="/dl/test?a=1&amp;b=2">Save</button>"#),
+        PageSays::Next(url) if url.as_str()=="https://fuckingfast.co/dl/test?a=1&b=2")
+    );
+    assert!(matches!(
+        read_page(
+            &u,
+            br#"<a href="/dl/first">x</a><a href="/dl/second">y</a>"#
+        ),
+        PageSays::Nothing
+    ));
     for bad in [
         "https://evil.org/dl/x",
         "https://fuckingfast.co.evil.org/dl/x",
@@ -480,12 +583,15 @@ pub(crate) fn second_look(at: &Url) -> Option<Url> {
 /// `at` is a site's address for a file: a web page from it without a file name is the site
 /// talking, never the file (it is an error, not saved).
 pub(crate) fn expects_file(at: &Url) -> bool {
-    hosted_page(at) || gdrive::expects_file(at)
+    hosted_page(at) || gdrive::expects_file(at) || repository_file(at).is_some()
 }
 
 pub(crate) fn hosted_page(at: &Url) -> bool {
     let id = at.path().strip_prefix('/').unwrap_or("");
     at.scheme() == "https"
+        && at.port().is_none()
+        && at.username().is_empty()
+        && at.password().is_none()
         && matches!(at.host_str(), Some("fuckingfast.co" | "www.fuckingfast.co"))
         && id.len() == 12
         && id

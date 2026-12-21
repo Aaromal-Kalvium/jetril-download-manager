@@ -4,6 +4,58 @@
 use mdm_engine::{Destination, Download, Options, Request};
 use mdm_labserver::{Config, Faults, LabServer, LogEntry, content};
 
+/// Public SharpCompress fixtures. Never open or extract the archives.
+#[tokio::test]
+#[ignore = "uses public GitHub, GitLab and Hugging Face files"]
+async fn live_repository_files() {
+    use sha1::{Digest, Sha1};
+    let dir = tempfile::tempdir().unwrap();
+    let mut rows = include_str!("live_archives.tsv").lines();
+    let rev = rows.next().unwrap();
+    let mut count = 0;
+    for row in rows {
+        let mut fields = row.split('\t');
+        let path = fields.next().unwrap();
+        let size = fields.next().unwrap().parse::<usize>().unwrap();
+        let hash = fields.next().unwrap();
+        let url = format!("https://github.com/adamhathcock/sharpcompress/blob/{rev}/{path}");
+        let file = dir.path().join(format!("part{count}"));
+        mdm_engine::fetch(url.parse().unwrap(), &file, fast_opts(), |_, _| {})
+            .await
+            .unwrap();
+        let bytes = std::fs::read(file).unwrap();
+        assert_eq!(bytes.len(), size);
+        let mut digest = Sha1::new();
+        digest.update(format!("blob {size}\0"));
+        digest.update(bytes);
+        assert_eq!(hex::encode(digest.finalize()), hash, "{path}");
+        count += 1;
+    }
+    assert_eq!(count, 44);
+    println!("Verified {count} archive parts against pinned Git blob IDs");
+    for (url, expected) in [
+        (
+            "https://gitlab.com/gitlab-org/gitlab/-/blob/master/README.md",
+            "GitLab",
+        ),
+        (
+            "https://huggingface.co/bigscience/bloom/blob/main/model.safetensors.index.json",
+            "model_00072-of-00072.safetensors",
+        ),
+    ] {
+        let file = dir.path().join(expected);
+        mdm_engine::fetch(url.parse().unwrap(), &file, fast_opts(), |_, _| {})
+            .await
+            .unwrap();
+        let text = std::fs::read_to_string(file).unwrap();
+        assert!(
+            !text.to_ascii_lowercase().contains("<!doctype html") && text.contains(expected),
+            "{url}"
+        );
+        println!("Verified {url}");
+    }
+}
+
 /// How long a test waits for the lab server's log to take in every request (`settled`).
 const SETTLE: std::time::Duration = std::time::Duration::from_secs(20);
 

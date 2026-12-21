@@ -1,8 +1,16 @@
-# Jetril for Windows - Preview 23 development
+# Jetril for Windows - Preview 24 development
 
 Jetril is an independent fork of [Mister Download Manager](https://github.com/anefzaoui/misterdownloadmanager). It can split a supported file across Wi-Fi, Ethernet and USB tethering. One connection is enough for ordinary downloads. The server must support byte ranges for bonding, and combining connections can be slower on some networks.
 
-**Modified 20 December 2026.** This source snapshot packages the 0.5.2-based Jetril changes, including the Windows dashboard, multi-adapter range scheduling, adapter budgets, persistent transfer graphs, Link Grabber recovery, page import and a local signed update flow. See [Changes and licensing](NOTICE.md). Original credits and warranty notices remain in place.
+**Modified 21 December 2026.** This source snapshot packages the 0.5.2-based Jetril changes, including the Windows dashboard, multi-adapter range scheduling, adapter budgets, persistent transfer graphs, Link Grabber recovery, page import and a local signed update flow. See [Changes and licensing](NOTICE.md). Original credits and warranty notices remain in place.
+
+## Website links and multipart downloads in Preview 24
+
+Paste public GitHub, GitLab.com or Hugging Face file pages into Add download. Jetril requests the file version of ordinary HTTPS file pages. It leaves URLs with query strings alone on these hosts. Folder pages and gated files can still require browser interaction.
+
+In Link Grabber, links ending in filename hints such as `#Blue%20Sky.part001.rar` can form one package per archive and host even if the path contains only an ID. The hint helps group and check parts. It cannot establish the file's identity or enable extraction by itself. For FuckingFast links, Jetril can read an unambiguous public download button. Sign-in and verification still happen in the browser.
+
+Developers can run `cargo test --locked -p mdm-engine --test e2e live_repository_files -- --ignored --nocapture` to fetch 44 small [SharpCompress test volumes](https://github.com/adamhathcock/sharpcompress/tree/f13ee8245915f1acb0886d645c96922c543e865f/tests/TestArchives/Archives), compare their sizes and Git blob IDs, and check public GitLab and Hugging Face files. The test uses a temporary directory and does not extract archives.
 
 ## Browser verification in Preview 23
 

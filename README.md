@@ -1,8 +1,14 @@
-# Jetril for Windows - Preview 24 development
+# Jetril for Windows - Preview 25 development
 
 Jetril is an independent fork of [Mister Download Manager](https://github.com/anefzaoui/misterdownloadmanager). It can split a supported file across Wi-Fi, Ethernet and USB tethering. One connection is enough for ordinary downloads. The server must support byte ranges for bonding, and combining connections can be slower on some networks.
 
 **Modified 21 December 2026.** This source snapshot packages the 0.5.2-based Jetril changes, including the Windows dashboard, multi-adapter range scheduling, adapter budgets, persistent transfer graphs, Link Grabber recovery, page import and a local signed update flow. See [Changes and licensing](NOTICE.md). Original credits and warranty notices remain in place.
+
+## Local bonding recovery in Preview 25
+
+On supported segmented transfers, Jetril reassigns unfinished ranges when a connection drops. It uses shorter ranges after a failure, tries returning connections after a brief delay, and respects server retry times. A connection is reported as rejoined after 256 KiB of new payload. Automatic bonding needs an unlimited primary connection. All data budgets remain unlimited by default.
+
+To compare simulated 8, 5 and 3 MiB/s connections and test a complete outage locally, run `cargo test --offline --locked --release -p mdm-engine --test e2e -- --test-threads=1 --nocapture local_bond_comparison bonded_repeated_loss_and_return`. These tests use loopback and verify SHA-256. Physical adapter performance and reconnection with a new IP address need separate testing.
 
 ## Website links and multipart downloads in Preview 24
 

@@ -7,6 +7,8 @@ struct Lane {
     bytes: u64,
     rate: u64,
     until: Option<Instant>,
+    losses: u8,
+    recovered_bytes: u64,
 }
 
 #[derive(Default)]
@@ -38,8 +40,17 @@ impl Control {
     pub(super) fn leave(&mut self, i: usize) {
         self.lanes[i].active -= 1;
     }
-    pub(super) fn record(&mut self, i: usize, n: u64, now: Instant) {
+    pub(super) fn record(&mut self, i: usize, n: u64, now: Instant) -> bool {
         let l = &mut self.lanes[i];
+        let mut rejoined = false;
+        // A late packet from a previous request must not clear a fresh cooldown.
+        if l.losses > 0 && l.until.is_none_or(|end| now >= end) {
+            l.recovered_bytes += n;
+            if l.recovered_bytes >= 256 * 1024 {
+                l.losses = 0;
+                rejoined = true;
+            }
+        }
         let elapsed = now.saturating_duration_since(*l.sample.get_or_insert(now));
         l.bytes += n;
         if elapsed >= Duration::from_millis(300) {
@@ -52,9 +63,22 @@ impl Control {
             l.sample = Some(now);
             l.bytes = 0;
         }
+        rejoined
     }
     pub(super) fn blocked(&self, i: usize, now: Instant) -> bool {
         self.lanes[i].until.is_some_and(|t| t > now)
+    }
+    pub(super) fn disconnect(&mut self, i: usize, now: Instant) -> bool {
+        let l = &mut self.lanes[i];
+        // Multiple sockets can fail together. Count one outage per cooldown,
+        // preserve Retry-After, and back off only if the route keeps failing.
+        if l.until.is_none_or(|end| now >= end) {
+            l.losses = (l.losses + 1).min(4);
+            l.until = Some(now + Duration::from_secs(1 << (l.losses - 1)));
+            l.recovered_bytes = 0;
+            l.rate = 0;
+        }
+        (0..self.lanes.len()).any(|j| !self.blocked(j, now))
     }
     pub(super) fn throttle(&mut self, i: usize, delay: Option<Duration>, now: Instant) {
         let end = now
@@ -79,21 +103,32 @@ impl Control {
             .map(|t| t.saturating_duration_since(now).min(Duration::from_secs(1)))
     }
     pub(super) fn pick(&self, preferred: usize, now: Instant) -> usize {
+        self.pick_allowed(preferred, now, |_| true)
+            .unwrap_or(preferred)
+    }
+    pub(super) fn pick_allowed(
+        &self,
+        preferred: usize,
+        now: Instant,
+        allowed: impl Fn(usize) -> bool,
+    ) -> Option<usize> {
         // Keep one stream per available network, then weight spare streams by
         // measured aggregate throughput divided by the new stream count.
-        let known = self.lanes.iter().all(|l| l.rate > 0);
-        (0..self.lanes.len())
-            .filter(|&i| !self.blocked(i, now))
-            .max_by_key(|&i| {
-                let l = &self.lanes[i];
-                let weight = if known { l.rate } else { 1 << 20 };
-                (
-                    l.active == 0,
-                    weight / (1 + l.active as u64),
-                    i == preferred,
-                )
-            })
-            .unwrap_or(preferred)
+        let eligible = |&i: &usize| allowed(i) && !self.blocked(i, now);
+        let known = (0..self.lanes.len())
+            .filter(eligible)
+            .all(|i| self.lanes[i].rate > 0);
+        (0..self.lanes.len()).filter(eligible).max_by_key(|&i| {
+            let l = &self.lanes[i];
+            let weight = if known { l.rate } else { 1 << 20 };
+            (
+                l.losses > 0 && l.active == 0,
+                l.active == 0,
+                l.losses == 0,
+                weight / (1 + l.active as u64),
+                i == preferred,
+            )
+        })
     }
     pub(super) fn disk(&mut self, elapsed: Duration, now: Instant) {
         if self.next_change.is_some_and(|t| t > now) {
@@ -123,6 +158,33 @@ impl Control {
 }
 
 #[test]
+fn cooldown_respects_throttles_and_recovers_without_a_retry_storm() {
+    let mut c = Control::default();
+    c.configure(3, 8);
+    let now = Instant::now();
+    c.throttle(1, Some(Duration::from_secs(10)), now);
+    assert!(c.disconnect(0, now));
+    c.disconnect(0, now);
+    c.disconnect(1, now);
+    assert_eq!(c.pick(0, now), 2);
+    assert_eq!(c.pick_allowed(0, now, |i| i != 2), None);
+    let later = now + Duration::from_secs(1);
+    assert_eq!(c.pick(2, later), 0);
+    c.enter(0);
+    assert_eq!(c.pick(0, later), 2);
+    c.leave(0);
+    c.disconnect(0, later);
+    assert!(c.blocked(0, later + Duration::from_secs(1)));
+    assert!(c.blocked(1, later + Duration::from_secs(8)));
+    let back = later + Duration::from_secs(2);
+    assert!(!c.record(0, 128 * 1024, back));
+    assert!(c.record(0, 128 * 1024, back));
+    assert!(!c.record(0, 256 * 1024, back));
+    c.disconnect(0, back);
+    assert!(!c.blocked(0, back + Duration::from_secs(1)));
+}
+
+#[test]
 fn spare_workers_follow_rate_without_starving_a_lane() {
     let mut c = Control::default();
     c.configure(3, 8);
@@ -131,7 +193,7 @@ fn spare_workers_follow_rate_without_starving_a_lane() {
     }
     let now = Instant::now() + Duration::from_secs(1);
     for (i, n) in [1, 8, 2].into_iter().enumerate() {
-        c.record(i, n << 20, now)
+        c.record(i, n << 20, now);
     }
     assert_eq!(c.pick(0, now), 1);
     c.leave(0);

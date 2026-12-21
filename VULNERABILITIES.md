@@ -1,5 +1,7 @@
 # Dependency review · 15 December 2026
 
+Preview 26 removes the GTK dependency chain containing glib 0.18.5 (GHSA-wrw7-89jp-8q8g) from Cargo.lock. See vendor/drag-windows for the Windows-only drag implementation. The scan counts below describe the older snapshot. Recheck the current lockfile in CI and the vendored source separately.
+
 Scope: OSV batch queries for the 918 external package/version entries in Cargo.lock, plus six distinct Git revisions. All six revision queries returned no matching advisories. Matching a Git fork by its registry name and version is approximate. No claim is made about unpublished issues, bundled third-party source inside dependencies or non-Rust programs.
 
 ## Changes in the candidate

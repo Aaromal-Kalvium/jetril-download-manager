@@ -194,11 +194,12 @@ pub struct Options {
     /// Options → Proxy / Socks → Network adapter (#35): the adapter every connection goes
     /// through, or none at all.
     pub route: crate::net::Route,
-    /// Optional second bound route for direct HTTP range requests.
+    /// Additional bound routes for direct HTTP range requests.
     pub extra_routes: Vec<crate::net::Route>,
-    /// Newly claimed segmented payload bytes by primary and secondary route.
+    /// Optional reservations on additional routes. The primary must be uncapped.
     pub calendar_reserves: Vec<Option<CalendarGrant>>,
     pub budgets: Vec<Option<(Arc<std::sync::atomic::AtomicU64>, u64)>>,
+    /// Newly claimed segmented payload bytes by primary and additional routes.
     pub route_bytes: Option<Arc<[std::sync::atomic::AtomicU64]>>,
     /// A service account that unlocks this download's link first (#44, `crate::unlock`): asked
     /// before the first request and when the direct link dies. Not in the resume state (like
@@ -1146,7 +1147,6 @@ impl Download {
         let cancel = CancellationToken::new();
         let shared = Arc::new(Shared {
             adaptive: Mutex::default(),
-            stalled: Mutex::default(),
             view: Mutex::new(Snapshot {
                 state: State::Probing,
                 url,
@@ -1242,7 +1242,6 @@ pub async fn fetch(
 
 struct Shared {
     adaptive: Mutex<adaptive::Control>,
-    stalled: Mutex<StalledLanes>,
     view: Mutex<Snapshot>,
     /// What the download's client learnt of its server (#140); the look's when it went on
     /// from the look's answer.
@@ -1258,48 +1257,6 @@ struct Shared {
     /// Bytes received and claimed but not yet written, in the connections' buffers: shown as
     /// downloaded (they are), but never saved as such.
     held: std::sync::atomic::AtomicU64,
-}
-
-#[derive(Default)]
-struct StalledLanes(std::collections::HashMap<usize, std::time::Instant>);
-
-impl StalledLanes {
-    fn choose(&mut self, preferred: usize, count: usize, now: std::time::Instant) -> Option<usize> {
-        // A recovered network needs a fresh request even if its original worker retired.
-        if let Some(lane) = self
-            .0
-            .iter()
-            .find_map(|(&lane, &until)| (lane < count && now >= until).then_some(lane))
-        {
-            self.0.remove(&lane);
-            return Some(lane);
-        }
-        self.available(preferred, count, now)
-    }
-
-    fn available(&self, preferred: usize, count: usize, now: std::time::Instant) -> Option<usize> {
-        (0..count)
-            .map(|offset| (preferred + offset) % count)
-            .find(|lane| self.0.get(lane).is_none_or(|until| now >= *until))
-    }
-
-    fn pause(&mut self, lane: usize, now: std::time::Instant) {
-        self.0.insert(lane, now + Duration::from_secs(3));
-    }
-}
-
-#[test]
-fn stalled_lane_becomes_eligible_again() {
-    let now = std::time::Instant::now();
-    let mut lanes = StalledLanes::default();
-    lanes.pause(2, now);
-    assert_eq!(lanes.choose(2, 3, now), Some(0));
-    assert_eq!(lanes.choose(1, 3, now + Duration::from_secs(3)), Some(2));
-    lanes.pause(2, now);
-    lanes.pause(0, now);
-    assert_eq!(lanes.choose(0, 3, now), Some(1));
-    lanes.pause(1, now);
-    assert_eq!(lanes.choose(0, 3, now), None);
 }
 
 // Bound follow-up requests to about two seconds of work on this worker. The
@@ -1760,6 +1717,7 @@ async fn run_fresh(
     cancel: CancellationToken,
     kept: Option<KeptAnswer>,
 ) -> Result<Outcome, Error> {
+    validate_primary(&opts)?;
     let mut opts = opts;
     // The first request had to give up the browser's User-Agent (#372).
     let mut asked_as_mdm = false;
@@ -2284,6 +2242,16 @@ async fn checked_stream(
     Ok(())
 }
 
+fn validate_primary(opts: &Options) -> Result<(), Error> {
+    if opts.budgets.first().is_some_and(Option::is_some) {
+        return Err(Error::Net {
+            kind: NetKind::Connect,
+            cause: "An unlimited primary connection is required".into(),
+        });
+    }
+    Ok(())
+}
+
 async fn run_resume(
     saved: ResumeState,
     state_file: PathBuf,
@@ -2292,6 +2260,7 @@ async fn run_resume(
     shared: Arc<Shared>,
     cancel: CancellationToken,
 ) -> Result<Outcome, Error> {
+    validate_primary(&opts)?;
     let mut opts = opts;
     if saved.asked_as_mdm
         && let Some(agent) = opts.agent_fallback.take()
@@ -3273,7 +3242,7 @@ async fn worker(ctx: Arc<Ctx>, id: WorkerId, mut first: Option<Body>) -> Result<
         } else {
             a.written.min(ctx.opts.verify_overlap)
         };
-        let lane = if lanes > 1 && !whole {
+        let mut lane = if lanes > 1 && !whole {
             ctx.shared
                 .adaptive
                 .lock()
@@ -3282,19 +3251,13 @@ async fn worker(ctx: Arc<Ctx>, id: WorkerId, mut first: Option<Body>) -> Result<
         } else {
             lane
         };
-        let mut lane = ctx
-            .shared
-            .stalled
-            .lock()
-            .unwrap()
-            .choose(lane, lanes, std::time::Instant::now())
-            .unwrap_or(lane);
-        // A kept initial response is already bound to the primary socket.
-        if whole {
-            lane = 0;
-        }
         if previous_lane != Some(lane) {
             window = 4 << 20;
+        }
+        // Leave a worker available to test a returning path instead of tying
+        // every worker to a multi-megabyte range on the surviving paths.
+        if failures > 0 && lanes > 1 {
+            window = window.min(512 << 10);
         }
         let mut to = if !whole && lanes > 1 {
             a.to.min(a.from.saturating_add(window))
@@ -3317,19 +3280,39 @@ async fn worker(ctx: Arc<Ctx>, id: WorkerId, mut first: Option<Body>) -> Result<
             };
             if let Some(g) = &grant {
                 to = a.from + g.remaining;
-            } else {
-                lane = 0;
             }
         }
         if lanes > 1 {
-            let mut control = ctx.shared.adaptive.lock().unwrap();
-            if !whole && control.blocked(lane, std::time::Instant::now()) {
-                // A spent budget can otherwise accidentally send work to a throttled primary.
-                drop(control);
-                ctx.shared.with_planner(|p| p.release(id));
-                return Err(Error::Throttled(StatusCode::TOO_MANY_REQUESTS, None));
+            let assigned = {
+                let mut control = ctx.shared.adaptive.lock().unwrap();
+                let now = std::time::Instant::now();
+                let needs_grant = ctx.opts.budgets.get(lane).is_some_and(Option::is_some);
+                let chosen = if whole {
+                    Some(0)
+                } else if control.blocked(lane, now) || (needs_grant && grant.is_none()) {
+                    // A reservation belongs only to the route that issued it.
+                    control.pick_allowed(0, now, |i| {
+                        ctx.opts.budgets.get(i).is_none_or(Option::is_none)
+                    })
+                } else {
+                    Some(lane)
+                };
+                if let Some(i) = chosen {
+                    control.enter(i);
+                }
+                chosen
+            };
+            if assigned != Some(lane) {
+                drop(grant.take());
             }
-            control.enter(lane);
+            let Some(chosen) = assigned else {
+                ctx.shared.with_planner(|p| p.release(id));
+                tokio::select! {
+                    _ = ctx.cancel.cancelled() => return Err(Error::Cancelled),
+                    _ = tokio::time::sleep(Duration::from_millis(100)) => continue,
+                }
+            };
+            lane = chosen;
         }
         previous_lane = Some(lane);
         let began = std::time::Instant::now();
@@ -3429,19 +3412,14 @@ async fn worker(ctx: Arc<Ctx>, id: WorkerId, mut first: Option<Body>) -> Result<
                         ))
                 {
                     let now = std::time::Instant::now();
-                    let other = {
-                        let mut cooldown = ctx.shared.stalled.lock().unwrap();
-                        cooldown.pause(lane, now);
-                        cooldown.available(lane, lanes, now)
-                    };
-                    if other.is_some() {
+                    if ctx.shared.adaptive.lock().unwrap().disconnect(lane, now) {
                         let route = if lane == 0 {
                             &ctx.opts.route
                         } else {
                             &ctx.opts.extra_routes[lane - 1]
                         };
                         ctx.shared.event(format!(
-                            "{} unavailable. Reassigning range (3 s cooldown)",
+                            "{} unavailable. Reassigning range",
                             route.label().unwrap_or("Connection")
                         ));
                         // The planner rechecks overlap and reserves budgets on the next assignment.
@@ -3788,12 +3766,10 @@ async fn receive(
         {
             let now = std::time::Instant::now();
             let c = ctx.shared.adaptive.lock().unwrap();
-            let stalled = ctx.shared.stalled.lock().unwrap();
             (0..1 + ctx.extra_clients.len()).find(|&i| {
                 i != lane
                     && c.can_help()
                     && !c.blocked(i, now)
-                    && stalled.available(i, 1 + ctx.extra_clients.len(), now) == Some(i)
                     && ctx.opts.budgets.get(i).is_none_or(Option::is_none)
             })
         } else {
@@ -3923,11 +3899,22 @@ async fn receive(
                 ctx.shared.held.fetch_add(n, Ordering::Relaxed);
                 received += n;
                 if !ctx.extra_clients.is_empty() && n > 0 {
-                    ctx.shared
-                        .adaptive
-                        .lock()
-                        .unwrap()
-                        .record(lane, n, std::time::Instant::now());
+                    let rejoined = ctx.shared.adaptive.lock().unwrap().record(
+                        credited,
+                        n,
+                        std::time::Instant::now(),
+                    );
+                    if rejoined {
+                        let route = if credited == 0 {
+                            &ctx.opts.route
+                        } else {
+                            &ctx.opts.extra_routes[credited - 1]
+                        };
+                        ctx.shared.event(format!(
+                            "{} rejoined the download",
+                            route.label().unwrap_or("Connection")
+                        ));
+                    }
                 }
                 if let Some(counter) = ctx.opts.route_bytes.as_ref().and_then(|v| v.get(credited)) {
                     counter.fetch_add(n, Ordering::Relaxed);

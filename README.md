@@ -1,8 +1,20 @@
-# Jetril for Windows - Preview 24 development
+# Jetril for Windows - Preview 26 development
 
 Jetril is an independent fork of [Mister Download Manager](https://github.com/anefzaoui/misterdownloadmanager). It can split a supported file across Wi-Fi, Ethernet and USB tethering. One connection is enough for ordinary downloads. The server must support byte ranges for bonding, and combining connections can be slower on some networks.
 
 **Modified 21 December 2026.** This source snapshot packages the 0.5.2-based Jetril changes, including the Windows dashboard, multi-adapter range scheduling, adapter budgets, persistent transfer graphs, Link Grabber recovery, page import and a local signed update flow. See [Changes and licensing](NOTICE.md). Original credits and warranty notices remain in place.
+
+## Preview 26
+
+Link Grabber counts duplicate URLs and groups split archives when the server supplies the filenames. Edited package settings take precedence. Public repository file links include Codeberg and Gitea. Sign-in and site challenges still require a browser.
+
+Use **Package settings** for priority, names, extraction and session-only passwords. Move a package before any file starts. **Retry failed** targets failed files in the visible group. **Extract** opens extraction for a completed archive. Link Grabber 1.3 can capture direct file clicks on the current page with your permission. Reloading stops capture.
+
+## Local bonding recovery in Preview 25
+
+On supported segmented transfers, Jetril reassigns unfinished ranges when a connection drops. It uses shorter ranges after a failure, tries returning connections after a brief delay, and respects server retry times. A connection is reported as rejoined after 256 KiB of new payload. Automatic bonding needs an unlimited primary connection. All data budgets remain unlimited by default.
+
+To compare simulated 8, 5 and 3 MiB/s connections and test a complete outage locally, run `cargo test --offline --locked --release -p mdm-engine --test e2e -- --test-threads=1 --nocapture local_bond_comparison bonded_repeated_loss_and_return`. These tests use loopback and verify SHA-256. Physical adapter performance and reconnection with a new IP address need separate testing.
 
 ## Website links and multipart downloads in Preview 24
 
@@ -53,7 +65,7 @@ Choose **Review and choose folder**. With link checks enabled, only selected rea
 
 ## Browser extension
 
-[Link Grabber 1.2](extension/jetril-grabber/README.md) adds **Send to Jetril** with the Windows installer. Portable builds and [Link Grabber 1.0.1 for Preview 14](https://github.com/Aaromal-Kalvium/jetril-download-manager/releases/tag/link-grabber-v1.0.1) support clipboard import with **Ctrl+V**.
+[Link Grabber 1.3](extension/jetril-grabber/README.md) adds **Send to Jetril** with the Windows installer. Portable builds and [Link Grabber 1.0.1 for Preview 14](https://github.com/Aaromal-Kalvium/jetril-download-manager/releases/tag/link-grabber-v1.0.1) support clipboard import with **Ctrl+V**.
 
 ## Help build Jetril
 
@@ -80,7 +92,9 @@ Keep the sandbox separate from installed copies. The adjacent data folder enable
 - [Security and releases](SECURITY.md) explains trust boundaries and pending release work.
 - [Source audit](AUDIT.md) records what was checked and what still needs review.
 
-The files under upstream/ describe the original project. Its installer, donation links, releases and issue tracker belong to MDM. Jetril has a [project issue tracker](https://github.com/Aaromal-Kalvium/jetril-download-manager/issues) and [release destination](https://github.com/Aaromal-Kalvium/jetril-download-manager/releases). The in-app updater accepts locally staged signed packages. Automatic online installation is disabled.
+The files under upstream/ describe the original project. Its installer, donation links, releases and issue tracker belong to MDM. Jetril has a [project issue tracker](https://github.com/Aaromal-Kalvium/jetril-download-manager/issues) and [release destination](https://github.com/Aaromal-Kalvium/jetril-download-manager/releases). The Windows updater checks a staged signed package first, then GitHub preview releases containing both release.txt and Jetril.exe. Enable **Check GitHub daily** in Tools for optional checks. Downloads from GitHub and installation require confirmation. Exit Jetril from the tray when prompted. The updater replaces only Jetril.exe. Install the full setup for changes to the browser bridge.
+
+To roll back, exit Jetril and run tools/Restore-Preview.ps1 from this source tree with -Target pointing to Jetril.exe, -Backup pointing to the previous executable under the adjacent backup folder, and -ExpectedHash set to the SHA-256 of the previous executable from an independently verified copy. The displaced executable stays in backup. Settings and queued files are unchanged by the script.
 
 See [notice review](NOTICE-REVIEW.md) and [dependency scan](VULNERABILITIES.md). To rebuild the fork icons on Windows, run ./tools/icon/build-jetril.ps1 before building.
 

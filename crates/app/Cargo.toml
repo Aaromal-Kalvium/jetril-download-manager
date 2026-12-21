@@ -74,7 +74,7 @@ eframe = { workspace = true, features = ["wgpu_no_default_features"] }
 # which win32job uses, and wgpu-hal doesn't build with that one.
 wgpu = { version = "30.0", default-features = false, features = ["dx12", "wgsl"] }
 # Drag the downloaded file out of Download complete (OLE drag and drop).
-drag = "2.1.1"
+drag = { path = "../../vendor/drag-windows" }
 raw-window-handle = "0.6"
 # Latin, Greek and Cyrillic text drawn by DirectWrite as Windows' classic controls draw it
 # (win32.rs `text_rasterizer`): its COM interfaces, which windows-sys doesn't have. The windows
@@ -83,7 +83,8 @@ windows = { version = "0.62", default-features = false, features = ["Win32_Graph
 
 # The notification-area icon and its menu (tray.rs).
 [target.'cfg(not(target_os = "linux"))'.dependencies]
-tray-icon = "0.26.1"
+# AppIndicator is a Linux-only backend. The Linux target below uses ksni.
+tray-icon = { version = "0.26.1", default-features = false }
 
 # Linux: windows on Wayland and X11; the tray over D-Bus (StatusNotifierItem:
 # KDE, and GNOME with its AppIndicator extension), no GTK.

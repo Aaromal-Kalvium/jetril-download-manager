@@ -89,6 +89,13 @@ pub fn repository_file(url: &Url) -> Option<Url> {
     }
     let (i, raw) = match url.host_str()? {
         "github.com" => (3, "raw"),
+        "codeberg.org" | "gitea.com"
+            if path.len() >= 7
+                && path[3] == "src"
+                && matches!(path[4], "branch" | "tag" | "commit") =>
+        {
+            (3, "raw")
+        }
         "gitlab.com" => (
             path.iter().position(|s| *s == "-").filter(|i| *i >= 3)? + 1,
             "raw",
@@ -106,7 +113,10 @@ pub fn repository_file(url: &Url) -> Option<Url> {
         }
         _ => return None,
     };
-    if path.len() < i + 3 || path[i] != "blob" {
+    if path.len() < i + 3
+        || !matches!(path[i], "blob" | "src")
+        || (path[i] == "src" && !matches!(url.host_str(), Some("codeberg.org" | "gitea.com")))
+    {
         return None;
     }
     path[i] = raw;
@@ -167,6 +177,26 @@ pub(crate) fn read_page(at: &Url, page: &[u8]) -> PageSays {
 
 #[test]
 fn repository_file_pages() {
+    for host in ["codeberg.org", "gitea.com"] {
+        for kind in ["tag", "branch", "commit"] {
+            let page =
+                Url::parse(&format!("https://{host}/org/proj/src/{kind}/main/f.zip")).unwrap();
+            assert_eq!(
+                repository_file(&page).unwrap().path(),
+                format!("/org/proj/raw/{kind}/main/f.zip")
+            );
+        }
+        for path in [
+            "src/branch/main",
+            "src/branch/main/file?token=abc",
+            "src/unknown/main/file",
+        ] {
+            assert!(
+                repository_file(&Url::parse(&format!("https://{host}/org/proj/{path}")).unwrap())
+                    .is_none()
+            );
+        }
+    }
     for (page, file) in [
         (
             "https://gitlab.com/team/group/repo/-/blob/main/dir/a%20b.zip#L8",

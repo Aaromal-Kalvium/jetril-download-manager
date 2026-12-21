@@ -1,8 +1,14 @@
 param([Parameter(Mandatory)][string]$Candidate,[Parameter(Mandatory)][string]$Folder)
 $ErrorActionPreference = 'Stop'
 $version = [int](Get-Content "$PSScriptRoot/preview-version.txt")
-$thumb = Get-Content "$PSScriptRoot/jetril-signer.txt"
-$cert = Get-Item "Cert:\CurrentUser\My\$thumb"
+$pub=([xml](Get-Content "$PSScriptRoot/jetril-public.xml" -Raw)).RSAKeyValue.Modulus
+$candidates=@(Get-ChildItem Cert:\CurrentUser\My | Where-Object {
+    $_.HasPrivateKey -and $_.NotAfter -gt (Get-Date) -and $_.PublicKey.Oid.Value -eq '1.2.840.113549.1.1.1' -and
+        [Convert]::ToBase64String($_.PublicKey.Key.ExportParameters($false).Modulus) -ceq $pub
+})
+if ($candidates.Count -ne 1) { throw 'Expected exactly one unexpired local Jetril signing certificate matching the pinned key.' }
+$cert=$candidates[0]
+$thumb=$cert.Thumbprint
 New-Item -ItemType Directory -Force $Folder | Out-Null
 $file = Join-Path $Folder 'Jetril.exe'
 Copy-Item -LiteralPath $Candidate -Destination $file -Force

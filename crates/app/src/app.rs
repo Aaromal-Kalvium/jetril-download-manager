@@ -5556,7 +5556,7 @@ impl App {
             Cmd::ReportProblem => crate::help::report_problem(),
             Cmd::CheckUpdates => {
                 #[cfg(windows)]
-                if let Err(e) = preview::check() {
+                if let Err(e) = preview::check(false) {
                     rfd::MessageDialog::new()
                         .set_title("Jetril updates")
                         .set_description(e.to_string())
@@ -8208,6 +8208,17 @@ impl App {
         let again = self
             .update_checked_this_run
             .is_some_and(|t| now - t >= crate::help::CHECK_EVERY);
+        #[cfg(windows)]
+        if self.settings.update_check && !crate::offscreen() && (first || again) {
+            self.update_checked_this_run = Some(now);
+            if now.saturating_sub(self.settings.update_checked) >= crate::help::CHECK_EVERY
+                || self.settings.update_checked > now
+            {
+                self.settings.update_checked = now;
+                self.dirty = true;
+                let _ = preview::check(true);
+            }
+        }
         if !cfg!(windows) && self.auto_update.is_none()
             && self.settings.update_check
             // Off-screen test runs check only when told where (MDM_UPDATE_FEED: their own feed).
@@ -8234,7 +8245,7 @@ impl App {
             self.raise_options = false;
         }
         // Until the check at start is due.
-        if !cfg!(windows) && self.update_checked_this_run.is_none() && self.settings.update_check {
+        if self.update_checked_this_run.is_none() && self.settings.update_check {
             ctx.request_repaint_after(crate::help::CHECK_AFTER_START);
         }
         let done = self
@@ -10055,7 +10066,10 @@ fn live_package_pause() {
             output.textures_delta.clear();
             output
         };
-        let _ = frame(vec![]);
+        // Allow the centered modal and its scroll area to settle before hit testing.
+        for _ in 0..4 {
+            let _ = frame(vec![]);
+        }
         let out = frame(vec![]);
         let pos = out
             .shapes

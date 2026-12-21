@@ -30,7 +30,15 @@ with sync_playwright() as p, tempfile.TemporaryDirectory() as temp:
     manifest['host_permissions'] = ['https://fixture.test/*']
     manifest['background'] = {'service_worker':'test.js'}
     (ext/'manifest.json').write_text(json.dumps(manifest))
-    (ext/'test.js').write_text('chrome.runtime.onInstalled.addListener(()=>{});')
+    (ext/'test.js').write_text("""
+        globalThis.clicks=[];
+        chrome.runtime.sendNativeMessage=async (host, data)=>{
+            globalThis.clicks.push({host,data});
+            return {status:"accepted"};
+        };
+        importScripts('capture-worker.js');
+        chrome.runtime.onInstalled.addListener(()=>{});
+    """)
     ctx = p.chromium.launch_persistent_context(
         str(Path(temp)/'user'), headless=True, channel='chromium',
         executable_path=os.getenv('JETRIL_CHROME'),
@@ -98,6 +106,29 @@ with sync_playwright() as p, tempfile.TemporaryDirectory() as temp:
         popup.click('#copy')
         assert popup.evaluate('window.copied') == 'https://fixture.test/fresh.zip?sign=x%2By'
         print('PASS dynamic buttons, open shadow roots, media sources and signed query preservation')
+        # Test the real listener and service worker with a simulated native host.
+        page.evaluate("""() => {
+            window.normal=0;
+            document.addEventListener("click", e=>{e.preventDefault();window.normal++});
+            const link=document.createElement("a");
+            link.id="capture-test";
+            link.href="/movie.7z.001?token=signed%2Btoken";
+            link.textContent="Part";
+            document.body.prepend(link);
+        }""")
+        expect(popup.locator('#capture')).not_to_be_checked()
+        page.click('#capture-test')
+        popup.check('#capture')
+        expect(popup.locator('#capture')).to_be_enabled()
+        page.click('#capture-test')
+        page.click('#capture-test',modifiers=['Alt'])
+        page.eval_on_selector('#capture-test', 'a=>a.click()')
+        popup.uncheck('#capture')
+        expect(popup.locator('#capture')).to_be_enabled()
+        page.click('#capture-test')
+        assert page.evaluate('window.normal') == 4
+        assert worker.evaluate('globalThis.clicks') == [{'host':host['name'],'data':{'links':['https://fixture.test/movie.7z.001?token=signed%2Btoken']}}]
+        print('PASS opt-in click capture, Alt bypass, synthetic clicks, disable and signed URL')
         page.goto('about:blank')
         popup.click('#refresh')
         expect(popup.locator('#status')).to_have_text('Page unavailable')

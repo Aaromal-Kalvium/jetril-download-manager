@@ -1988,20 +1988,20 @@ async fn bonded_repeated_loss_and_return() {
     for peer in 1..=3 {
         s.set_peer_rate([127, 0, 0, peer].into(), 2 << 20);
     }
-    let opts = lab_options(&[1, 2, 3], 96 << 20);
+    let opts = lab_options(&[1, 2, 3], 144 << 20);
     let counts = opts.route_bytes.clone().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let dl = Download::start(
         Request {
-            url: s.url("/gen/96M/recovery.bin?seed=23").parse().unwrap(),
+            url: s.url("/gen/144M/recovery.bin?seed=23").parse().unwrap(),
             headers: Default::default(),
             dest: Destination::Dir(dir.path().to_owned()),
         },
         opts,
     );
     let read = |idx: usize| counts[idx].load(Ordering::Relaxed);
-    timeout(Duration::from_secs(45), async {
-        for idx in [0usize, 2] {
+    timeout(Duration::from_secs(70), async {
+        for idx in [0usize, 2, 0] {
             while read(idx) < 512 * 1024 {
                 sleep(Duration::from_millis(50)).await;
             }
@@ -2029,10 +2029,47 @@ async fn bonded_repeated_loss_and_return() {
                 );
                 sleep(Duration::from_millis(50)).await;
             }
-            println!("route {} resumed after {} bytes", idx + 1, cut);
+            println!(
+                "route {} resumed after {} ms (at {} bytes)",
+                idx + 1,
+                returning.elapsed().as_millis(),
+                cut
+            );
         }
+        // Drop every path together, then bring just one back before restoring the others.
+        for peer in 1..=3 {
+            s.set_peer_rate([127, 0, 0, peer].into(), 0);
+        }
+        sleep(Duration::from_millis(1400)).await;
+        let before = read(1);
+        s.set_peer_rate([127, 0, 0, 2].into(), 2 << 20);
+        timeout(Duration::from_secs(12), async {
+            while read(1) < before + 256 * 1024 {
+                sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("no progress after complete outage");
+        println!("single returning route made progress after all paths dropped");
+        let paused = [read(0), read(2)];
+        for peer in [1, 3] {
+            s.set_peer_rate([127, 0, 0, peer].into(), 2 << 20);
+        }
+        timeout(Duration::from_secs(15), async {
+            while read(0) < paused[0] + 256 * 1024 || read(2) < paused[1] + 256 * 1024 {
+                sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("both remaining routes should rejoin");
+        assert!(
+            dl.snapshot()
+                .events
+                .iter()
+                .any(|e| e.text.contains("rejoined the download"))
+        );
         let out = dl.wait().await.unwrap();
-        assert_eq!(out.size, 96 << 20);
+        assert_eq!(out.size, 144 << 20);
         assert_eq!(read(0) + read(1) + read(2), out.size);
         println!(
             "verified {} bytes across {}, {}, {}",
@@ -2041,10 +2078,30 @@ async fn bonded_repeated_loss_and_return() {
             read(1),
             read(2)
         );
-        assert!(s.log().iter().filter(|e| e.outcome == "dropped").count() >= 2);
+        assert!(s.log().iter().filter(|e| e.outcome == "dropped").count() >= 3);
     })
     .await
     .expect("a disconnected route did not return");
+}
+
+#[tokio::test]
+async fn bonded_capped_primary_rejected_before_transfer() {
+    let lab = server("").await;
+    let mut opts = lab_options(&[1, 2], 1 << 20);
+    opts.budgets = vec![Some((Default::default(), 1))];
+    let dir = tempfile::tempdir().unwrap();
+    let result = Download::start(
+        Request {
+            url: lab.url("/gen/1M/test.bin?seed=23").parse().unwrap(),
+            headers: Default::default(),
+            dest: Destination::Dir(dir.path().to_owned()),
+        },
+        opts,
+    )
+    .wait()
+    .await;
+    assert!(matches!(result, Err(mdm_engine::Error::Net { .. })));
+    assert!(lab.log().is_empty());
 }
 
 #[tokio::test]

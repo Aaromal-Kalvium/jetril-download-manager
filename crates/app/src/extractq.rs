@@ -57,6 +57,7 @@ pub struct Extracts {
     seen: HashSet<PathBuf>,
     /// An archive that needs its password (or another one): asked in a small window.
     pub ask: Option<PasswordDialog>,
+    pending_passwords: VecDeque<PasswordDialog>,
     /// A 7z or RAR archive and no 7-Zip: said in a small window (once a session when it was
     /// extracted by itself; each time Extract is chosen).
     pub needs_7zip: Option<ToolDialog>,
@@ -82,6 +83,12 @@ fn volume_set<'a>(item: &'a Item, items: &'a [Item]) -> Vec<(u32, &'a Item)> {
     let Some(v) = volume_key(&item.file_name) else {
         return vec![(1, item)];
     };
+    // Both foo.zip.001 and foo.7z.001 are Split volumes with the same base.
+    let format = |name: &str| {
+        name.to_ascii_lowercase()
+            .rsplit_once('.')
+            .is_some_and(|(base, _)| base.ends_with(".7z"))
+    };
     let dir = item.dest.parent();
     let pkg = item.package.as_ref().map(|p| p.id);
     let mut set: Vec<(u32, &Item)> = items
@@ -89,12 +96,14 @@ fn volume_set<'a>(item: &'a Item, items: &'a [Item]) -> Vec<(u32, &'a Item)> {
         .filter(|i| i.dest.parent() == dir && i.package.as_ref().map(|p| p.id) == pkg)
         .filter_map(|i| {
             let w = volume_key(&i.file_name)?;
-            (w.kind == v.kind && w.base.to_lowercase() == v.base.to_lowercase())
-                .then_some((w.index, i))
+            (w.kind == v.kind
+                && w.base.to_lowercase() == v.base.to_lowercase()
+                && (v.kind != mdm_extract::VolumeKind::Split
+                    || format(&i.file_name) == format(&item.file_name)))
+            .then_some((w.index, i))
         })
         .collect();
     set.sort_by_key(|(n, _)| *n);
-    set.dedup_by_key(|(n, _)| *n);
     set
 }
 
@@ -134,6 +143,14 @@ impl Extracts {
         }
         let (_, first) = set[0];
         let archive = first.dest.clone();
+        if self
+            .ask
+            .iter()
+            .chain(&self.pending_passwords)
+            .any(|d| d.job.archive == archive)
+        {
+            return;
+        }
         let waiting = self.queue.iter().any(|j| j.archive == archive)
             || self
                 .running
@@ -174,8 +191,19 @@ impl Extracts {
         {
             r.cancel.store(true, Ordering::Relaxed);
         }
-        self.queue
-            .retain(|j| !j.ids.iter().any(|i| ids.contains(i)));
+        let removed = |job: &Job| job.ids.iter().any(|i| ids.contains(i));
+        self.queue.retain(|j| {
+            if removed(j) {
+                self.seen.remove(&j.archive);
+                false
+            } else {
+                true
+            }
+        });
+        self.pending_passwords.retain(|d| !removed(&d.job));
+        if self.ask.as_ref().is_some_and(|d| removed(&d.job)) {
+            self.ask = self.pending_passwords.pop_front();
+        }
     }
 
     /// Closing: the archive being extracted stops (its staging folder goes).
@@ -234,10 +262,11 @@ impl Extracts {
             Err(e @ (Error::NeedsPassword | Error::WrongPassword)) => {
                 self.seen.remove(&job.archive);
                 note(items, failed(&name, &e));
-                // Asked once at a time; a second archive waiting for its password is told in its
-                // log, to try again with Extract.
+                let prompt = PasswordDialog::new(job, matches!(e, Error::WrongPassword));
                 if self.ask.is_none() {
-                    self.ask = Some(PasswordDialog::new(job, matches!(e, Error::WrongPassword)));
+                    self.ask = Some(prompt);
+                } else {
+                    self.pending_passwords.push_back(prompt);
                 }
                 return;
             }
@@ -311,6 +340,7 @@ impl Extracts {
     /// The password window's answer: extract again with it, or leave the archive.
     pub fn answer(&mut self, password: Option<String>) {
         let Some(ask) = self.ask.take() else { return };
+        self.ask = self.pending_passwords.pop_front();
         if let Some(pw) = password {
             let mut job = ask.job;
             job.password = Some(pw);
@@ -416,7 +446,11 @@ fn start(job: Job, ctx: &egui::Context) -> Running {
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&j, &stop)))
                 .unwrap_or_else(|_| Err(Error::Damaged("the decoder failed".into())));
             // Extracted: the archive (and its volumes) to the Trash, when asked.
-            let trashed = (r.is_ok() && j.delete).then(|| {
+            let trashed = (j.delete
+                && r.as_ref()
+                    .is_ok_and(|report| report.files > 0 && report.skipped.is_empty())
+                && !stop.load(Ordering::Relaxed))
+            .then(|| {
                 let present: Vec<PathBuf> =
                     j.files.iter().filter(|f| f.exists()).cloned().collect();
                 to_trash(&present)
@@ -685,6 +719,39 @@ mod tests {
         i
     }
 
+    #[test]
+    fn password_prompts_survive_other_failures_and_removal() {
+        let mut q = Extracts::default();
+        let mut items: Vec<_> = (1..=3)
+            .map(|id| item(id, &format!("{id}.zip"), Status::Complete, Some(7)))
+            .collect();
+        for id in 1..=3 {
+            q.finished(id, &items, &Settings::default());
+            let job = q.queue.pop_front().unwrap();
+            q.finish(job, Err(Error::NeedsPassword), None, &mut items);
+        }
+        assert_eq!(q.ask.as_ref().unwrap().job.ids, [1]);
+        q.forget(&[2]);
+        q.answer(Some("one".into()));
+        assert_eq!(q.queue[0].ids, [1]);
+        assert_eq!(q.queue[0].password.as_deref(), Some("one"));
+        assert_eq!(q.ask.as_ref().unwrap().job.ids, [3]);
+        q.answer(None);
+        assert!(q.ask.is_none());
+    }
+    #[test]
+    fn split_formats_never_mix_or_guess_duplicate_volumes() {
+        let mut items = vec![
+            item(1, "x.7z.001", Status::Complete, Some(9)),
+            item(2, "x.zip.001", Status::Complete, Some(9)),
+        ];
+        let mut q = Extracts::default();
+        q.finished(2, &items, &Settings::default());
+        assert_eq!(q.queue[0].ids, [2]);
+        items.push(item(3, "x.7z.001", Status::Complete, Some(9)));
+        q.finished(1, &items, &Settings::default());
+        assert_eq!(q.queue.len(), 1);
+    }
     #[test]
     fn names_of_archives() {
         for n in [

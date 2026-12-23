@@ -121,7 +121,9 @@ fn load_from(p: &Path, empty: Loaded) -> Loaded {
         Some(mut f) => {
             for i in &mut f.items {
                 // Downloads that were running when the app closed are now stopped (resumable).
-                if i.status == Status::Downloading {
+                if i.status == Status::Downloading
+                    || (i.paused_by_user && i.status == Status::Queued)
+                {
                     i.status = Status::Stopped;
                 }
                 // Live progress isn't written to this file; the engine's resume state is the

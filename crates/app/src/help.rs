@@ -293,6 +293,7 @@ impl Updates {
         self.press = true;
     }
 
+    #[cfg(not(windows))]
     pub fn check(rt: &tokio::runtime::Handle, ctx: &egui::Context) -> Self {
         Updates {
             slot: Some(check(rt, ctx)),
@@ -729,7 +730,7 @@ impl About {
                 let ink = winui::TEXT();
                 egui::Image::from_bytes(
                     "bytes://mdm-48.png",
-                    include_bytes!("../assets/icons/app/mdm-48.png"),
+                    include_bytes!("../assets/icons/app/jetril-48.png"),
                 )
                 .paint_at(ui, winui::r(o, 16.0, 16.0, 48.0, 48.0));
                 winui::text(
@@ -957,7 +958,7 @@ impl TellFriend {
             crate::i18n::t(
                 "I download with Mister Download Manager: fast, free, and it looks like the download manager you already know. {link}",
             ),
-            &[("link", SITE)],
+            &[("link", REPO)],
         )
     }
 

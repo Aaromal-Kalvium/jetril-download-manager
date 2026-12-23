@@ -270,7 +270,7 @@ fn take_place(item: &mut Item, target: PathBuf) {
 /// and they can start in the same moment, before the engine has reserved anything). None: it
 /// stays. A row with data of its own never moves, so a resume finds its pieces.
 fn place_to_take(item: &Item, items: &[Item]) -> Option<PathBuf> {
-    if item.downloaded > 0 || item.owns_resume_state() {
+    if item.downloaded > 0 {
         return None;
     }
     let dir = item.dest.parent()?;
@@ -285,6 +285,18 @@ fn place_to_take(item: &Item, items: &[Item]) -> Option<PathBuf> {
             .file_stem()
             .map(|s| s.to_string_lossy().to_lowercase())
     };
+    // Most starts have no name collision. Never open a sidecar on the UI
+    // thread just to discover that no other row could have reserved this name.
+    let collision = others().any(|o| {
+        if item.video.is_some() {
+            stem(o) == stem(item)
+        } else {
+            lower(&o.dest) == lower(&item.dest)
+        }
+    });
+    if !collision || item.owns_resume_state() {
+        return None;
+    }
     if item.video.is_some() {
         // yt-dlp takes any `<stem>.*` there as its own (#32): the stem has to be free.
         others()
@@ -663,9 +675,6 @@ pub struct App {
     queues: Vec<Queue>,
     /// Failure time and count per download, for queue retries.
     failures: HashMap<u64, (Instant, u32)>,
-    /// Stopped by hand while they could have run: a running queue leaves them alone until
-    /// they are started again or the queue is started anew (#341).
-    stopped_by_hand: std::collections::HashSet<u64>,
     /// Seconds since local midnight at the last scheduler tick.
     clock: u32,
     /// Scheduler → "Wake the computer to run this queue": the wake set with the system (#142).
@@ -1185,7 +1194,6 @@ impl App {
             last_layout: None,
             queues,
             failures: HashMap::new(),
-            stopped_by_hand: Default::default(),
             clock: seconds_now(),
             wake: Default::default(),
             commands,
@@ -1766,7 +1774,9 @@ impl App {
         self.adapter_paused
             .retain(|id| self.items.iter().any(|i| i.id == *id) && !ready.contains(id));
         for id in ready {
-            self.start(id, false);
+            if self.item(id).is_some_and(|i| !i.paused_by_user) {
+                self.start(id, false);
+            }
         }
     }
 
@@ -2557,13 +2567,16 @@ impl App {
 
     /// Start or resume a download; `show` opens its progress dialog (IDM's default).
     fn start(&mut self, id: u64, show: bool) {
-        self.stopped_by_hand.remove(&id);
+        self.dashboard.requested.remove(&id);
         let rt = self.rt.clone();
         let Some(item) = self.item(id) else { return };
         // A finished gallery may start again: it fetches the files not there yet (#58).
         if item.live.is_some() || (item.status == Status::Complete && item.gallery.is_none()) {
             return;
         }
+        item.paused_by_user = false;
+        item.recovery = None;
+        self.dirty = true;
         // A video from a page: yt-dlp, not the engine.
         if self.item(id).is_some_and(|i| i.video.is_some()) {
             self.start_video(id, show);
@@ -2630,6 +2643,27 @@ impl App {
                 .chain(opts.extra_routes.iter())
                 .map(|r| r.label().unwrap_or_default().to_string())
                 .collect();
+            opts.route_weights = names
+                .iter()
+                .map(|name| {
+                    self.settings
+                        .adapter_weights
+                        .get(name)
+                        .copied()
+                        .unwrap_or(1)
+                })
+                .collect();
+            opts.route_pacing = names
+                .iter()
+                .map(|name| {
+                    self.dashboard
+                        .coolers
+                        .entry(name.clone())
+                        .or_default()
+                        .limiter
+                        .clone()
+                })
+                .collect();
             opts.calendar_reserves = names
                 .iter()
                 .map(|name| match self.settings.period(name) {
@@ -2672,6 +2706,13 @@ impl App {
                     })
                     .collect(),
             );
+            self.dashboard.bindings.insert(
+                id,
+                std::iter::once(&opts.route)
+                    .chain(opts.extra_routes.iter())
+                    .cloned()
+                    .collect(),
+            );
             self.dashboard.bytes.insert(id, (names, bytes.clone()));
         }
         // Download File Info's open answer for it, if it has one (#28); used once.
@@ -2688,39 +2729,20 @@ impl App {
         // Resume whenever there is something to resume. If that fails, say why and keep the
         // data: starting over would overwrite it, and that is only ever the user's choice.
         let state = state_path(&item.dest);
-        let dl = if state.exists() {
-            match Download::resume(state, headers, opts) {
-                Ok(dl) => dl,
-                Err(e) => {
-                    item.status = Status::Error;
-                    item.error = Some(crate::errors::describe(&e));
-                    item.last_try = Some(model::now_stamp());
-                    self.dirty = true;
-                    return;
-                }
-            }
-        } else {
-            // Nothing to resume. A missing folder is created by the engine; a removed drive is
-            // reported without touching the progress shown for the data on it.
-            if item.dest.parent().is_none_or(std::path::Path::is_dir) {
-                item.downloaded = 0;
-            }
-            // A name nobody gave (the address's guess) is the server's to give: into the folder,
-            // under its Content-Disposition name (#28); the row follows the file made.
-            let dest = match item.dest.parent() {
-                Some(dir) if item.name_from_url => Destination::Dir(dir.to_owned()),
-                _ => Destination::File(item.dest.clone()),
-            };
-            Download::start_with(
-                Request {
-                    url: item.url.clone(),
-                    headers,
-                    dest,
-                },
-                opts,
-                kept,
-            )
+        let dest = match item.dest.parent() {
+            Some(dir) if item.name_from_url => Destination::Dir(dir.to_owned()),
+            _ => Destination::File(item.dest.clone()),
         };
+        let dl = Download::start_or_resume(
+            Request {
+                url: item.url.clone(),
+                headers,
+                dest,
+            },
+            state,
+            opts,
+            kept,
+        );
         item.note(if item.downloaded > 0 {
             // i18n: event log entry, past tense: the download resumed (just now)
             crate::i18n::t("Resumed")
@@ -2760,7 +2782,16 @@ impl App {
     /// The user's Stop (or Pause): it stays stopped, even in a queue that is running (#341).
     fn stop_by_hand(&mut self, id: u64) {
         self.stop(id);
-        self.stopped_by_hand.insert(id);
+        self.dashboard.requested.remove(&id);
+        self.quota.held.retain(|held| *held != id);
+        self.adapter_paused.retain(|held| *held != id);
+        if let Some(item) = self.item(id) {
+            item.paused_by_user = true;
+            if item.status == Status::Queued {
+                item.status = Status::Stopped;
+            }
+            self.dirty = true;
+        }
     }
 
     fn stop_all(&mut self) {
@@ -2798,6 +2829,7 @@ impl App {
     /// too: a finished file, or the data so far (a torrent's files when its session runs).
     fn remove_download(&mut self, id: u64, files: bool) {
         if self.item(id).is_some_and(|i| i.live.is_none()) {
+            self.dashboard.requested.remove(&id);
             if let Some(spec) = self.item(id).and_then(|i| i.torrent.clone()) {
                 self.torrent_host.forget(&self.rt, &spec.hash, files);
             } else if files
@@ -3316,12 +3348,72 @@ impl App {
         }
     }
 
+    /// Commit the new address to the matching checkpoint first. If that fails,
+    /// the old URL, credentials, and queued item remain usable.
+    fn update_source(item: &mut Item, url: &url::Url) -> Result<(), String> {
+        if item.live.is_some() {
+            return Err("Pause the download before replacing its link.".into());
+        }
+        if !mdm_engine::supported(url) || !url.username().is_empty() || url.password().is_some() {
+            return Err("Choose a supported download address without embedded credentials.".into());
+        }
+        let path = state_path(&item.dest);
+        if path.try_exists().map_err(|e| e.to_string())? {
+            let mut saved = mdm_engine::state::ResumeState::load(&path)?;
+            if saved.url != item.url || saved.dest != item.dest {
+                return Err(
+                    "The partial download belongs to another file. The link was not changed."
+                        .into(),
+                );
+            }
+            if !matches!(url.scheme(), "http" | "https")
+                || !matches!(item.url.scheme(), "http" | "https")
+            {
+                return Err("Partial file link replacement requires HTTP or HTTPS.".into());
+            }
+            saved.url = url.clone();
+            saved.final_url = url.clone();
+            saved.check_replacement = true;
+            saved.write(&path).map_err(|e| e.to_string())?;
+        } else if item.downloaded > 0
+            && item.status != Status::Complete
+            && item.video.is_none()
+            && item.torrent.is_none()
+            && item.gallery.is_none()
+        {
+            return Err(
+                "Resume information is missing. The partial download was left untouched.".into(),
+            );
+        }
+        item.context.post = None;
+        item.context.post_type = None;
+        item.context.final_url = None;
+        if url.origin() != item.url.origin() {
+            item.context.cookies = None;
+            item.context.cookie_jar.clear();
+            item.context.proxy = None;
+            item.context.proxy_pac = None;
+            item.context.proxy_login = false;
+        }
+        Ok(())
+    }
+
     /// File Properties → OK.
     fn apply_properties(&mut self, c: crate::properties::Changes) {
         let Some(item) = self.item(c.id) else { return };
+        let new_origin = c
+            .address
+            .as_ref()
+            .is_some_and(|url| url.origin() != item.url.origin());
+        if let Some(url) = &c.address
+            && let Err(message) = Self::update_source(item, url)
+        {
+            self.notice = Some(("Refresh link", message));
+            return;
+        }
         item.description = c.description;
-        item.login = c.login;
-        item.context.referer = c.referer;
+        item.login = if new_origin { None } else { c.login };
+        item.context.referer = if new_origin { None } else { c.referer };
         // "Through …" changed (#44): the next start goes the new way. The service's link is
         // dropped from the resume state: directly, it continues from the host's own address;
         // through the account, from a new link the service gives. The size and validators
@@ -3343,21 +3435,15 @@ impl App {
             });
         }
         if let Some(url) = c.address {
-            // Refresh download address: the resume state follows, so the download continues
-            // from the new address (its size and validators still have to match).
-            let state = mdm_engine::state::state_path(&item.dest);
-            if let Ok(mut saved) = mdm_engine::state::ResumeState::load(&state) {
-                saved.url = url.clone();
-                saved.final_url = url.clone();
-                let _ = saved.write(&state);
-            }
             item.note(crate::i18n::fmt(
                 crate::i18n::t("Address changed to {host}"),
                 &[("host", &crate::i18n::ltr(url.host_str().unwrap_or("?")))],
             ));
             item.url = url;
             item.error = None;
-            if item.status == Status::Error {
+            item.recovery = None;
+            item.paused_by_user = item.status != Status::Complete;
+            if matches!(item.status, Status::Error | Status::Queued) {
                 item.status = Status::Stopped;
             }
         }
@@ -3366,6 +3452,13 @@ impl App {
             .move_to
             .filter(|dir| item.dest.parent() != Some(dir.as_path()))
             .map(|dir| mdm_engine::naming::destination(&dir, &item.file_name));
+        if item.paused_by_user {
+            self.failures.remove(&c.id);
+            self.dashboard.requested.remove(&c.id);
+            self.dashboard.rebinding.remove(&c.id);
+            self.quota.held.retain(|id| *id != c.id);
+            self.adapter_paused.retain(|id| *id != c.id);
+        }
         self.dirty = true;
         if let Some(target) = move_to {
             self.start_move(c.id, target);
@@ -4909,21 +5002,41 @@ impl App {
         if !self.queues[q].running {
             self.sound(2);
         }
+        // Starting another batch must not release user pauses in the same queue.
         self.queues[q].running = true;
-        for id in &self.queues[q].items {
-            self.stopped_by_hand.remove(id);
-        }
         self.tick_queues();
     }
 
     fn stop_queue(&mut self, q: usize) {
         self.queues[q].running = false;
         for id in self.queues[q].items.clone() {
+            self.dashboard.requested.remove(&id);
             self.stop(id);
         }
     }
 
-    /// How a queue sees one of its downloads.
+    fn retry_seconds(
+        item: &Item,
+        failures: &HashMap<u64, (Instant, u32)>,
+        queues: &[Queue],
+    ) -> Option<u64> {
+        let &(at, tries) = failures.get(&item.id)?;
+        if item.paused_by_user
+            || item.recovery.is_some()
+            || !queues.iter().any(|q| {
+                q.running
+                    && q.schedule.retries.is_none_or(|max| tries < max)
+                    && q.items.contains(&item.id)
+            })
+        {
+            return None;
+        }
+        let left = queue::retry_delay(tries)
+            .saturating_sub(at.elapsed())
+            .as_secs();
+        (left > 0).then_some(left)
+    }
+
     /// Every download's standing for the queues, by id.
     fn members(&self, now: Instant) -> std::collections::HashMap<u64, Member> {
         self.items
@@ -4935,7 +5048,8 @@ impl App {
     fn member_of(&self, i: &Item, now: Instant) -> Member {
         let id = i.id;
         match i.status {
-            Status::Stopped if self.stopped_by_hand.contains(&id) => Member::Held,
+            Status::Stopped | Status::Queued | Status::Error if i.paused_by_user => Member::Held,
+            Status::Error if i.recovery.is_some() => Member::Held,
             Status::Queued | Status::Stopped => Member::Waiting,
             Status::Downloading => Member::Running,
             Status::Complete => Member::Complete,
@@ -4943,6 +5057,104 @@ impl App {
                 let long_ago = now.checked_sub(queue::RETRY_DELAY).unwrap_or(now);
                 let (at, tries) = self.failures.get(&id).copied().unwrap_or((long_ago, 0));
                 Member::Failed { at, tries }
+            }
+        }
+    }
+
+    // Request only the chosen downloads. A stopped queue stays stopped for every other file.
+    fn control_files(&mut self, ids: &[u64], resume: bool) {
+        let ids: std::collections::HashSet<_> = ids.iter().copied().collect();
+        for item in &mut self.items {
+            let id = item.id;
+            if !ids.contains(&id) || item.status == Status::Complete {
+                continue;
+            }
+            if resume {
+                if !item.can_start() {
+                    continue;
+                }
+                item.paused_by_user = false;
+                item.recovery = None;
+                self.failures.remove(&id);
+                item.status = Status::Queued;
+                self.dashboard.requested.insert(id);
+            } else {
+                item.paused_by_user = true;
+                self.dashboard.requested.remove(&id);
+                self.dashboard.rebinding.remove(&id);
+                if let Some(live) = &item.live {
+                    live.dl.cancel();
+                } else if item.status == Status::Queued {
+                    item.status = Status::Stopped;
+                }
+            }
+        }
+        if !resume {
+            self.quota.held.retain(|id| !ids.contains(id));
+            self.adapter_paused.retain(|id| !ids.contains(id));
+        }
+        self.dirty = true;
+    }
+
+    // Keep the user's stored queue order. Sort a scheduling snapshot only for custom
+    // priorities, preserving the order of peers and the number of occupied slots.
+    fn ordered_queue<'a>(&self, q: &'a Queue) -> std::borrow::Cow<'a, Queue> {
+        let priorities: HashMap<_, _> = self
+            .items
+            .iter()
+            .filter_map(|item| {
+                let p = item.package.as_ref()?.priority;
+                (p != model::PackagePriority::Normal).then_some((item.id, p))
+            })
+            .collect();
+        if priorities.is_empty() {
+            return std::borrow::Cow::Borrowed(q);
+        }
+        let mut sorted = q.clone();
+        sorted
+            .items
+            .sort_by_key(|id| priorities.get(id).copied().unwrap_or_default());
+        std::borrow::Cow::Owned(sorted)
+    }
+
+    // Standalone downloads can also be selected. Give them the main queue's concurrency cap.
+    fn start_requested(&mut self, now: Instant) {
+        if self.dashboard.requested.is_empty() || (self.settings.limits_on && self.quota.blocked) {
+            return;
+        }
+        let members = self.members(now);
+        self.dashboard
+            .requested
+            .retain(|id| matches!(members.get(id), Some(Member::Waiting)));
+        let mut left = self.dashboard.requested.clone();
+        left.extend(self.items.iter().filter(|i| i.live.is_some()).map(|i| i.id));
+        for q in &self.queues {
+            for id in &q.items {
+                left.remove(id);
+            }
+        }
+        let mut starts = Vec::new();
+        for (index, q) in self.queues.iter().enumerate() {
+            let mut scoped = q.clone();
+            if index == 0 {
+                scoped.items.extend(left.iter().copied());
+            }
+            starts.extend(queue::to_start(
+                &self.ordered_queue(&scoped),
+                |id| {
+                    let m = member_in(&members, id);
+                    if m == Member::Running || self.dashboard.requested.contains(&id) {
+                        m
+                    } else {
+                        Member::Held
+                    }
+                },
+                now,
+            ));
+        }
+        for id in starts {
+            if self.dashboard.requested.contains(&id) {
+                self.start(id, false);
             }
         }
     }
@@ -4976,7 +5188,11 @@ impl App {
             }
             // Each download's standing, looked up once (a linear search per queued id before).
             let members = self.members(now);
-            let starts = queue::to_start(&self.queues[q], |id| member_in(&members, id), now);
+            let starts = queue::to_start(
+                &self.ordered_queue(&self.queues[q]),
+                |id| member_in(&members, id),
+                now,
+            );
             for id in starts {
                 self.start(id, false);
             }
@@ -4986,6 +5202,7 @@ impl App {
                 self.queue_done(q);
             }
         }
+        self.start_requested(now);
         // The next wake follows the schedules (set again when they change), and a queue that
         // wakes the computer keeps it awake while it runs (#142).
         self.wake.sync(&self.queues);
@@ -5018,7 +5235,7 @@ impl App {
                 let running: Vec<u64> = self
                     .items
                     .iter()
-                    .filter(|i| i.live.is_some())
+                    .filter(|i| i.live.is_some() && !i.paused_by_user)
                     .map(|i| i.id)
                     .collect();
                 for id in running {
@@ -5044,8 +5261,10 @@ impl App {
                 for id in std::mem::take(&mut self.quota.held) {
                     if let Some(item) = self.item(id) {
                         item.status = Status::Stopped;
+                        if !item.paused_by_user {
+                            self.start(id, false);
+                        }
                     }
-                    self.start(id, false);
                 }
                 self.dirty = true;
             }
@@ -5131,6 +5350,7 @@ impl App {
             Cmd::Resume => {
                 for id in many {
                     if self.item(id).is_some_and(|i| i.can_start()) {
+                        self.failures.remove(&id);
                         self.start(id, true);
                     }
                 }
@@ -5357,7 +5577,7 @@ impl App {
             Cmd::ReportProblem => crate::help::report_problem(),
             Cmd::CheckUpdates => {
                 #[cfg(windows)]
-                if let Err(e) = preview::check() {
+                if let Err(e) = preview::check(false) {
                     rfd::MessageDialog::new()
                         .set_title("Jetril updates")
                         .set_description(e.to_string())
@@ -5604,7 +5824,7 @@ impl App {
             self.dirty = true;
         }
         self.record_transfers();
-        self.check_network_changes();
+        self.check_network_changes(ctx);
         self.tick_queues();
         // A download started early behind Download File Info stays quiet until the dialog's
         // answer (Start shows its box then; Cancel drops it).
@@ -6623,16 +6843,33 @@ impl App {
             self.jetril_home(ui, full);
             return;
         }
+        let colors = crate::theme::colors();
+        let strip = egui::Rect::from_min_size(full.min, egui::vec2(full.width(), 42.));
+        ui.painter().rect_filled(strip, 0, colors.window);
+        ui.painter().hline(
+            strip.x_range(),
+            strip.bottom() - 1.,
+            egui::Stroke::new(1., colors.group_line),
+        );
+        if full.width() > 390. {
+            ui.painter().text(
+                strip.left_center() + egui::vec2(177., 0.),
+                egui::Align2::LEFT_CENTER,
+                "Advanced view",
+                egui::FontId::new(16., egui::FontFamily::Name("Heading".into())),
+                colors.text,
+            );
+        }
         if ui
             .put(
-                egui::Rect::from_min_size(full.min, egui::vec2(150.0, 25.0)),
-                egui::Button::new("Back to Jetril"),
+                egui::Rect::from_min_size(full.min + egui::vec2(10., 7.), egui::vec2(150.0, 27.0)),
+                egui::Button::new("Back to downloads"),
             )
             .clicked()
         {
             self.dashboard.advanced = false;
         }
-        full.min.y += 28.0;
+        full.min.y += 42.0;
         let o = full.min;
         let (w, h) = (full.width(), full.height());
         let mut chosen: Option<(Cmd, Option<u64>)> = None;
@@ -7313,7 +7550,7 @@ impl App {
         let dt = self
             .drop_target
             .get_or_insert_with(|| crate::droptarget::DropTarget::new(pos));
-        let icon = egui::include_image!("../assets/icons/app/mdm-48.png");
+        let icon = egui::include_image!("../assets/icons/app/jetril-48.png");
         for ev in dt.show(ctx, &icon) {
             use crate::droptarget::Event;
             match ev {
@@ -7756,6 +7993,7 @@ impl App {
                 name: pk.name.clone(),
                 extract: pk.extract,
                 delete_after: pk.delete,
+                priority: Default::default(),
                 password: pk.password.clone(),
             };
             for (d, name, size) in pk.links {
@@ -7810,7 +8048,9 @@ impl App {
         self.dirty = true;
         // Start runs the main queue (its files at once, as Options → Queue sets).
         if start && !added.is_empty() {
-            self.start_queue(0);
+            // Importing another batch must not release a package paused by hand.
+            self.queues[0].running = true;
+            self.tick_queues();
         }
     }
 
@@ -7989,6 +8229,17 @@ impl App {
         let again = self
             .update_checked_this_run
             .is_some_and(|t| now - t >= crate::help::CHECK_EVERY);
+        #[cfg(windows)]
+        if self.settings.update_check && !crate::offscreen() && (first || again) {
+            self.update_checked_this_run = Some(now);
+            if now.saturating_sub(self.settings.update_checked) >= crate::help::CHECK_EVERY
+                || self.settings.update_checked > now
+            {
+                self.settings.update_checked = now;
+                self.dirty = true;
+                let _ = preview::check(true);
+            }
+        }
         if !cfg!(windows) && self.auto_update.is_none()
             && self.settings.update_check
             // Off-screen test runs check only when told where (MDM_UPDATE_FEED: their own feed).
@@ -8015,7 +8266,7 @@ impl App {
             self.raise_options = false;
         }
         // Until the check at start is due.
-        if !cfg!(windows) && self.update_checked_this_run.is_none() && self.settings.update_check {
+        if self.update_checked_this_run.is_none() && self.settings.update_check {
             ctx.request_repaint_after(crate::help::CHECK_AFTER_START);
         }
         let done = self
@@ -8826,7 +9077,18 @@ impl App {
             handled = true;
             match inc.reply {
                 Some(reply) => {
-                    let _ = reply.send(self.answer(&inc.cmd));
+                    let answer = if let Some(links) = inc.cmd.browser_links {
+                        if !inc.cmd.remote && !self.headless && self.dashboard.browser_batch(&links)
+                        {
+                            self.show_window(ctx);
+                            "review-open".to_owned()
+                        } else {
+                            "review-rejected".to_owned()
+                        }
+                    } else {
+                        self.answer(&inc.cmd)
+                    };
+                    let _ = reply.send(answer);
                 }
                 None => self.handle_command(inc.cmd, ctx),
             }
@@ -9458,6 +9720,13 @@ fn batch_crash_restart() {
                 app.add_grabbed(false, vec![picks.remove(0)]);
                 assert_eq!(app.items.len(), 200);
                 if phase == "saved" {
+                    let ids = app.items.iter().map(|i| i.id).collect::<Vec<_>>();
+                    app.control_files(&ids, false);
+                    for i in &mut app.items {
+                        let tag = i.package.as_mut().unwrap();
+                        tag.priority = model::PackagePriority::High;
+                        tag.extract = true;
+                    }
                     store::save(
                         app.next_id,
                         &app.items,
@@ -9483,7 +9752,7 @@ fn batch_crash_restart() {
         let mut urls = std::collections::HashSet::new();
         for item in &app.items {
             let n: usize = item.url.path()[5..8].parse().unwrap();
-            assert!(n < 500 && n % 5 != 0);
+            assert!(n < 500 && !n.is_multiple_of(5));
             assert!(urls.insert(n) && ids.insert(item.id));
             assert_eq!(
                 item.dest,
@@ -9492,6 +9761,41 @@ fn batch_crash_restart() {
             );
         }
         assert_eq!(ids.len(), 400);
+        if phase == "verify" {
+            let first = app.items[0].package.as_ref().unwrap().id;
+            let group: Vec<_> = app
+                .items
+                .iter()
+                .filter(|i| i.package.as_ref().unwrap().id == first)
+                .map(|i| i.id)
+                .collect();
+            assert_eq!(group.len(), 200);
+            for i in &app.items {
+                let tag = i.package.as_ref().unwrap();
+                assert_eq!(i.paused_by_user, tag.id == first);
+                if tag.id == first {
+                    assert_eq!(i.status, Status::Stopped);
+                    assert_eq!(tag.priority, model::PackagePriority::High);
+                    assert!(tag.extract);
+                }
+            }
+            let now = Instant::now();
+            let members = app.members(now);
+            assert!(
+                group
+                    .iter()
+                    .all(|id| member_in(&members, *id) == Member::Held)
+            );
+            let next = queue::to_start(&app.queues[0], |id| member_in(&members, id), now);
+            assert!(!next.is_empty() && next.iter().all(|id| !group.contains(id)));
+            app.control_files(&group[..1], true);
+            let members = app.members(now);
+            assert_eq!(member_in(&members, group[0]), Member::Waiting);
+            assert_eq!(member_in(&members, group[1]), Member::Held);
+            app.control_files(&group, true);
+            assert_eq!(app.dashboard.requested.len(), 200);
+            assert!(!app.queues[0].running);
+        }
         assert_eq!(app.queues[0].items.len(), 400);
         for id in &app.queues[0].items {
             assert!(ids.remove(id));
@@ -9587,7 +9891,18 @@ fn live_limits_restart() {
                 .parse::<u64>()
                 .unwrap()
         };
+        if !first {
+            assert!(app.items[0].paused_by_user);
+            assert_eq!(app.items[0].status, Status::Stopped);
+            assert!(app.items[0].downloaded > 0);
+            app.queues[0].items = vec![1];
+            app.start_queue(0);
+            assert!(app.items[0].live.is_none());
+            assert_eq!(app.member_of(&app.items[0], Instant::now()), Member::Held);
+            app.queues[0].running = false;
+        }
         app.start(1, false);
+        assert!(!app.items[0].paused_by_user);
         let start = Instant::now();
         let cap = Some(512 * 1024);
         loop {
@@ -9610,7 +9925,7 @@ fn live_limits_restart() {
         assert_eq!(job.speed_limit(), if first { None } else { cap });
         if first {
             std::fs::write(dir.join("progress"), job.snapshot().downloaded.to_string()).unwrap();
-            app.stop(1);
+            app.stop_by_hand(1);
         }
         if !first {
             app.exercise_reconnect(&ctx);
@@ -9662,4 +9977,241 @@ fn live_limits_restart() {
                 .success()
         );
     }
+}
+
+#[test]
+fn live_package_pause() {
+    use mdm_labserver::{Config, Faults, LabServer, content};
+    use std::time::{Duration, Instant};
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    if std::env::var_os("JETRIL_PACKAGE_TEST").is_none() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("data");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("package-test"), b"").unwrap();
+        let exe = temp.path().join("PackageTest.exe");
+        std::fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+        assert!(
+            std::process::Command::new(exe)
+                .args(["--exact", "app::live_package_pause", "--nocapture"])
+                .env("JETRIL_PACKAGE_TEST", "1")
+                .env("MDM_OFFSCREEN", "1")
+                .env("MDM_DATA_DIR", dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+        return;
+    }
+    let dir = mdm_ipc::portable_dir().unwrap();
+    assert_eq!(mdm_ipc::data_dir().unwrap(), dir);
+    assert!(dir.join("package-test").exists());
+    let server = rt
+        .block_on(LabServer::start(Config {
+            faults: Faults::parse("rate=1M").unwrap(),
+            ..Default::default()
+        }))
+        .unwrap();
+    let ctx = egui::Context::default();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut app = App::new(
+        &ctx,
+        rt.handle().clone(),
+        rx,
+        ipc::Sink::new(tx, std::sync::Arc::new(|| {})),
+        store::load(),
+        crate::Start::Shown,
+    );
+    crate::theme::interface_fonts(&ctx);
+    app.settings.combine_networks = false;
+    app.settings.max_connections = 1;
+    app.settings.proxy_mode = 0;
+    app.queues[0].files_at_once = 2;
+    for id in 1..=4 {
+        let name = format!("part{id}.bin");
+        let mut file = Item::new(
+            id,
+            server
+                .url(&format!("/gen/4M/{name}?seed=23"))
+                .parse()
+                .unwrap(),
+            dir.join(&name),
+            Category::of(&name),
+        );
+        file.package = Some(model::PackageTag {
+            id: 1 + (id - 1) % 2,
+            name: "Same name".into(),
+            ..Default::default()
+        });
+        file.status = Status::Queued;
+        app.items.push(file);
+        app.queues[0].items.push(id);
+    }
+    app.next_id = 5;
+    let wait = |app: &mut App, condition: &dyn Fn(&App) -> bool| {
+        let start = Instant::now();
+        loop {
+            app.poll(&ctx);
+            assert!(app.items.iter().filter(|i| i.live.is_some()).count() <= 2);
+            if condition(app) {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(25),
+                "{:?}",
+                app.items
+                    .iter()
+                    .map(|i| (&i.status, i.downloaded, &i.error))
+                    .collect::<Vec<_>>()
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    };
+    // Drive the visible button through egui, including hit testing and dispatch.
+    let click = |app: &mut App, label: &str| {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400., 1100.));
+        let mut frame = |events| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.jetril_home(ui, screen),
+            );
+            // This headless test inspects shapes without a renderer to consume texture changes.
+            output.textures_delta.clear();
+            output
+        };
+        // Allow the centered modal and its scroll area to settle before hit testing.
+        for _ in 0..4 {
+            let _ = frame(vec![]);
+        }
+        let out = frame(vec![]);
+        let pos = out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == label => {
+                    Some(t.pos + t.galley.size() * 0.5)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "missing {label}, visible text: {:?}",
+                    out.shapes
+                        .iter()
+                        .filter_map(|s| match &s.shape {
+                            egui::Shape::Text(t) => Some(t.galley.text()),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                )
+            });
+        let _ = frame(vec![egui::Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            let _ = frame(vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            }]);
+        }
+    };
+    click(&mut app, "Package settings");
+    click(&mut app, "Low");
+    click(&mut app, "Save package");
+    assert_eq!(app.ordered_queue(&app.queues[0]).items, vec![2, 4, 1, 3]);
+    assert_eq!(app.queues[0].items, vec![1, 2, 3, 4]);
+    click(&mut app, "Package settings");
+    click(&mut app, "Normal");
+    click(&mut app, "Save package");
+    assert_eq!(app.ordered_queue(&app.queues[0]).items, vec![1, 2, 3, 4]);
+    click(&mut app, "+");
+    click(&mut app, "Pause file");
+    assert_eq!(app.items[0].status, Status::Stopped);
+    assert!(app.items[1..].iter().all(|i| i.status == Status::Queued));
+    click(&mut app, "Resume file");
+    assert_eq!(app.items[0].status, Status::Downloading);
+    assert!(app.items[1..].iter().all(|i| i.status == Status::Queued));
+    click(&mut app, "−");
+    app.start_queue(0);
+    wait(&mut app, &|a| {
+        a.items[..2].iter().all(|i| i.downloaded > 65536)
+    });
+    app.adapter_paused = vec![1, 2, 3];
+    app.quota.held = vec![1, 2, 3];
+    click(&mut app, "Pause package");
+    assert_eq!(app.adapter_paused, vec![2]);
+    assert_eq!(app.quota.held, vec![2]);
+    app.adapter_paused.clear();
+    app.quota.held.clear();
+    assert!(app.items[0].paused_by_user && app.items[2].paused_by_user);
+    wait(&mut app, &|a| a.items[0].live.is_none());
+    let paused = app.items[0].downloaded;
+    let before = app.items[1].downloaded;
+    app.start_queue(0);
+    wait(&mut app, &|a| a.items[1].downloaded > before + 262144);
+    assert_eq!(app.items[0].downloaded, paused);
+    assert!(app.items[0].live.is_none() && app.items[2].live.is_none());
+    assert!(app.items[1].live.is_some() && app.items[3].live.is_some());
+    eprintln!(
+        "Paused package stayed at {paused} bytes, unrelated file advanced from {before} to {}",
+        app.items[1].downloaded
+    );
+    click(&mut app, "Resume package");
+    wait(&mut app, &|a| {
+        a.items.iter().all(|i| i.status == Status::Complete)
+    });
+    let mut want = vec![0; 4 << 20];
+    content::fill(23, 0, &mut want);
+    for file in &app.items {
+        assert!(std::fs::read(&file.dest).unwrap() == want);
+    }
+}
+
+#[test]
+fn reliability_refresh_preserves_state_and_scopes_credentials() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut item = Item::new(
+        1,
+        "https://old.example/file".parse().unwrap(),
+        dir.path().join("file.bin"),
+        Category::General,
+    );
+    item.context.cookies = Some("private".into());
+    item.context.post = Some("private".into());
+    item.downloaded = 5;
+    let new = url::Url::parse("https://new.example/file").unwrap();
+    assert!(App::update_source(&mut item, &new).is_err());
+    assert!(item.context.cookies.is_some());
+    let path = state_path(&item.dest);
+    let mut state = mdm_engine::state::ResumeState::new(
+        item.url.clone(),
+        item.url.clone(),
+        item.dest.clone(),
+        10,
+        Default::default(),
+    );
+    state.segments.push(mdm_engine::planner::SavedSegment {
+        start: 0,
+        cursor: 5,
+        end: 10,
+    });
+    state.write(&path).unwrap();
+    App::update_source(&mut item, &new).unwrap();
+    let updated = mdm_engine::state::ResumeState::load(&path).unwrap();
+    assert!(updated.check_replacement);
+    assert_eq!(updated.url, new);
+    assert_eq!(updated.downloaded(), 5);
+    assert!(item.context.cookies.is_none() && item.context.post.is_none());
+    assert!(
+        App::update_source(&mut item, &new).is_err(),
+        "cannot claim a different checkpoint"
+    );
 }

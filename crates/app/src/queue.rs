@@ -1,5 +1,5 @@
 //! Download queues (notes/ENGINE.md §5, IDM's scheduler help): a queue downloads N files at a
-//! time in list order; a file that fails moves to the end and is retried 30 s later (or up to
+//! time in list order; a temporary failure moves to the end and retries with backoff (or up to
 //! a retry limit); finished files leave download queues; a queue with nothing left to start or
 //! running stops.
 
@@ -150,8 +150,13 @@ pub enum Member {
     },
 }
 
+/// Delay queue-level retries after connection-level retries are exhausted.
+pub fn retry_delay(tries: u32) -> Duration {
+    (RETRY_DELAY * (1 << tries.saturating_sub(1).min(4))).min(Duration::from_secs(300))
+}
+
 /// The ids to start now: in queue order, up to `files_at_once` running at once. Failed files
-/// wait `RETRY_DELAY` and are skipped after `retries` attempts.
+/// wait at least `RETRY_DELAY` and are skipped after `retries` attempts.
 pub fn to_start(q: &Queue, member: impl Fn(u64) -> Member, now: Instant) -> Vec<u64> {
     let running = q
         .items
@@ -168,7 +173,7 @@ pub fn to_start(q: &Queue, member: impl Fn(u64) -> Member, now: Instant) -> Vec<
             Member::Waiting => true,
             Member::Failed { at, tries } => {
                 q.schedule.retries.is_none_or(|max| tries < max)
-                    && now.duration_since(at) >= RETRY_DELAY
+                    && now.saturating_duration_since(at) >= retry_delay(tries)
             }
             Member::Running | Member::Complete | Member::Held => false,
         };
@@ -260,6 +265,22 @@ mod tests {
             "30 s delay"
         );
         assert_eq!(to_start(&q(1, &[7]), failed(1), t0 + RETRY_DELAY), vec![7]);
+        let mixed = q(1, &[7, 8]);
+        let retrying = |id| {
+            if id == 7 {
+                failed(2)(id)
+            } else {
+                Member::Waiting
+            }
+        };
+        assert_eq!(
+            to_start(&mixed, retrying, t0 + Duration::from_secs(59)),
+            vec![8]
+        );
+        assert_eq!(
+            to_start(&mixed, retrying, t0 + Duration::from_secs(60)),
+            vec![7]
+        );
         let mut limited = q(1, &[7]);
         limited.schedule.retries = Some(2);
         assert!(to_start(&limited, failed(2), t0 + RETRY_DELAY).is_empty());
@@ -295,4 +316,12 @@ mod tests {
         assert!(!crossed(eleven_pm, 82_800, 82_801));
         assert!(crossed((0, 0, 5), 86_398, 6), "across midnight");
     }
+}
+
+#[test]
+fn retry_backoff_is_bounded() {
+    assert_eq!(retry_delay(1).as_secs(), 30);
+    assert_eq!(retry_delay(2).as_secs(), 60);
+    assert_eq!(retry_delay(3).as_secs(), 120);
+    assert_eq!(retry_delay(u32::MAX).as_secs(), 300);
 }

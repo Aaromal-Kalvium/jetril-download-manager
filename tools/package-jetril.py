@@ -51,6 +51,9 @@ def main():
     with zipfile.ZipFile(out / f"{prefix}-Windows-x64-Portable.zip", "x", zipfile.ZIP_DEFLATED) as archive:
         for path in sorted(app.iterdir()):
             archive.write(path, path.relative_to(out))
+    # Only Setup registers a native host. Portable installs stay registry-free.
+    shutil.copyfile(args.exe.with_name("jetril-bridge.exe"), app / "jetril-bridge.exe")
+    shutil.copyfile(root / "tools/org.jetril.grabber.json", app / "org.jetril.grabber.json")
     subprocess.run([args.compiler, "/V2", f"/DPREVIEW={version}", f"/DOUTDIR={out}",
                     str(root / "tools/jetril-setup.nsi")], check=True)
     git("archive", "--format=zip", f"--prefix={prefix}/", f"--output={out / (prefix + '-Source.zip')}", "HEAD")

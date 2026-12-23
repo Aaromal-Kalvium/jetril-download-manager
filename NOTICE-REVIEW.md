@@ -23,8 +23,8 @@ The following 25 packages lacked an obvious top-level notice. Each now has a ver
 | lazy-regex-proc_macros | 3.6.2 | [Upstream license at package revision](https://raw.githubusercontent.com/Canop/lazy-regex/3263b3380ef7ca68f134340a44da87b34311edb8/LICENSE) |
 | profiling | 1.0.18 | Apache-2.0 option, standard text |
 | qrcodegen | 1.8.0 | Copyright and MIT grant in src/lib.rs |
-| rquickjs-core | 0.14.0 | [Upstream license at package revision](https://raw.githubusercontent.com/DelSkayn/rquickjs/d7ef5eeae702fea24c03643064de454f1c1dd4b0/LICENSE) |
-| rquickjs-sys | 0.14.0 | [Upstream license at package revision](https://raw.githubusercontent.com/DelSkayn/rquickjs/d7ef5eeae702fea24c03643064de454f1c1dd4b0/LICENSE) |
+| rquickjs-core | 0.15.0 | [Upstream license at package revision](https://raw.githubusercontent.com/DelSkayn/rquickjs/65683b3eb73a1818287357ddf2c3fddd23d281d4/LICENSE) |
+| rquickjs-sys | 0.15.0 | [Upstream license at package revision](https://raw.githubusercontent.com/DelSkayn/rquickjs/65683b3eb73a1818287357ddf2c3fddd23d281d4/LICENSE) |
 | samply-symbols | 0.24.1 | Pinned Samply repository root licenses, also used for samply-debugid and samply-object as of 15 December 2026 |
 | scala-native-demangle | 0.0.6 | Apache-2.0 option, standard text |
 | spirv | 0.4.0+sdk-1.4.341.0 | Apache-2.0 option, standard text |

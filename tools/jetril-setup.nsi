@@ -14,8 +14,8 @@ VIAddVersionKey "ProductName" "Jetril"
 VIAddVersionKey "FileDescription" "Jetril Download Manager Setup"
 VIAddVersionKey "FileVersion" "0.5.2.${PREVIEW}"
 VIAddVersionKey "LegalCopyright" "GPL-3.0-or-later. See LICENSE and NOTICE.md."
-!define MUI_ICON "..\crates\app\assets\icons\app\mdm.ico"
-!define MUI_UNICON "..\crates\app\assets\icons\app\mdm.ico"
+!define MUI_ICON "..\crates\app\assets\icons\app\jetril.ico"
+!define MUI_UNICON "..\crates\app\assets\icons\app\jetril.ico"
 !define MUI_WELCOMEPAGE_TITLE "Install Jetril Preview ${PREVIEW}"
 !define MUI_WELCOMEPAGE_TEXT "Install Jetril Download Manager for your Windows account.$\r$\n$\r$\nExit any running copy from the notification area before updating. Your downloads and profile are kept when uninstalling."
 !insertmacro MUI_PAGE_WELCOME
@@ -39,6 +39,10 @@ Section "Jetril"
   SetOutPath "$INSTDIR"
   SetOverwrite on
   File "${OUTDIR}\Jetril\Jetril.exe"
+  File "${OUTDIR}\Jetril\jetril-bridge.exe"
+  File "${OUTDIR}\Jetril\org.jetril.grabber.json"
+  WriteRegStr HKCU "Software\Google\Chrome\NativeMessagingHosts\org.jetril.grabber" "" "$INSTDIR\org.jetril.grabber.json"
+  WriteRegStr HKCU "Software\Microsoft\Edge\NativeMessagingHosts\org.jetril.grabber" "" "$INSTDIR\org.jetril.grabber.json"
   File "${OUTDIR}\Jetril\LICENSE"
   File "${OUTDIR}\Jetril\NOTICE.md"
   File "${OUTDIR}\Jetril\ATTRIBUTION.md"
@@ -63,6 +67,16 @@ Section "Uninstall"
   IfErrors 0 +3
     MessageBox MB_ICONSTOP "Exit Jetril from the notification area and try again." /SD IDOK
     Abort
+  ReadRegStr $0 HKCU "Software\Google\Chrome\NativeMessagingHosts\org.jetril.grabber" ""
+  ${If} $0 == "$INSTDIR\org.jetril.grabber.json"
+    DeleteRegKey HKCU "Software\Google\Chrome\NativeMessagingHosts\org.jetril.grabber"
+  ${EndIf}
+  ReadRegStr $0 HKCU "Software\Microsoft\Edge\NativeMessagingHosts\org.jetril.grabber" ""
+  ${If} $0 == "$INSTDIR\org.jetril.grabber.json"
+    DeleteRegKey HKCU "Software\Microsoft\Edge\NativeMessagingHosts\org.jetril.grabber"
+  ${EndIf}
+  Delete "$INSTDIR\org.jetril.grabber.json"
+  Delete "$INSTDIR\jetril-bridge.exe"
   Delete "$INSTDIR\LICENSE"
   Delete "$INSTDIR\NOTICE.md"
   Delete "$INSTDIR\ATTRIBUTION.md"

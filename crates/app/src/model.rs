@@ -337,6 +337,58 @@ pub enum Status {
     Error,
 }
 
+/// Failures for which retrying the unchanged request cannot fix the problem.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Recovery {
+    ReplaceLink,
+    SignIn,
+    Integrity,
+    CheckFile,
+}
+
+impl Recovery {
+    pub fn classify(error: &mdm_engine::Error) -> Option<Self> {
+        use mdm_engine::Error;
+        match error {
+            Error::LinkExpired => Some(Self::ReplaceLink),
+            Error::Status(code) if matches!(code.as_u16(), 404 | 410) => Some(Self::ReplaceLink),
+            Error::Status(code) if matches!(code.as_u16(), 401 | 403) => Some(Self::SignIn),
+            Error::GotWebPage | Error::BotCheck => Some(Self::SignIn),
+            Error::Refused(mdm_engine::Refusal::Service { fault, .. })
+                if fault.retry_wait().is_some() =>
+            {
+                None
+            }
+            Error::Refused(_) => Some(Self::CheckFile),
+            Error::FileChanged | Error::ChecksumMismatch(_) | Error::BadRange(_) => {
+                Some(Self::Integrity)
+            }
+            Error::BadState(_)
+            | Error::NoSpace { .. }
+            | Error::DiskFull
+            | Error::PathTooLong(_)
+            | Error::NoRanges
+            | Error::RangesUnavailable => Some(Self::CheckFile),
+            _ => None,
+        }
+    }
+
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::ReplaceLink => {
+                "The link may have expired. Use Refresh link, replace the address and resume."
+            }
+            Self::SignIn => {
+                "Access was refused. Sign in or verify in your browser, then refresh the link."
+            }
+            Self::Integrity => {
+                "The data did not match. Check the source and checksum before retrying."
+            }
+            Self::CheckFile => "Check the destination and resume support before retrying.",
+        }
+    }
+}
+
 /// One row of the download list. The persisted part is everything but `live`.
 #[derive(Serialize, Deserialize)]
 pub struct Item {
@@ -347,6 +399,11 @@ pub struct Item {
     pub size: Option<u64>,
     pub downloaded: u64,
     pub status: Status,
+    /// Explicit hold, distinct from an interrupted transfer that may restart automatically.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub paused_by_user: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<Recovery>,
     pub category: Category,
     pub description: String,
     pub last_try: Option<String>,
@@ -421,6 +478,14 @@ pub struct Item {
     pub notices: Vec<String>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum PackagePriority {
+    High,
+    #[default]
+    Normal,
+    Low,
+}
+
 /// A Link grabber package, as each of its downloads keeps it (#37).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PackageTag {
@@ -431,6 +496,8 @@ pub struct PackageTag {
     pub extract: bool,
     /// Then move them to the Recycle Bin (the Trash).
     pub delete_after: bool,
+    #[serde(default)]
+    pub priority: PackagePriority,
     /// The archives' password, typed in Link grabber: memory only, never written to disk.
     #[serde(skip)]
     pub password: Option<String>,
@@ -703,6 +770,8 @@ impl Item {
             gallery: None,
             log: Vec::new(),
             name_from_url: false,
+            paused_by_user: false,
+            recovery: None,
             package: None,
             server: None,
             direct: false,
@@ -797,9 +866,15 @@ impl Item {
         match ended {
             Some(status) => {
                 self.status = status;
+                self.recovery = if status == Status::Error {
+                    s.failure.as_ref().and_then(Recovery::classify)
+                } else {
+                    None
+                };
                 // In the interface language; the engine's English when it gave no failure.
                 self.error = s.failure.as_ref().map(crate::errors::describe).or(s.error);
                 if status == Status::Complete {
+                    self.paused_by_user = false;
                     self.downloaded = self.size.unwrap_or(self.downloaded);
                 }
                 // A video and its subtitles (#68), marked as downloaded from the web once
@@ -1285,4 +1360,26 @@ mod finished_file_gone_tests {
         ));
         std::fs::remove_dir_all(&dir).unwrap();
     }
+}
+
+#[test]
+fn reliability_link_and_access_failures_need_user_action() {
+    use mdm_engine::Error;
+    use reqwest::StatusCode;
+    assert_eq!(
+        Recovery::classify(&Error::Status(StatusCode::GONE)),
+        Some(Recovery::ReplaceLink)
+    );
+    assert_eq!(
+        Recovery::classify(&Error::Status(StatusCode::FORBIDDEN)),
+        Some(Recovery::SignIn)
+    );
+    assert_eq!(
+        Recovery::classify(&Error::Status(StatusCode::BAD_GATEWAY)),
+        None
+    );
+    assert_eq!(
+        Recovery::classify(&Error::ChecksumMismatch("SHA-256")),
+        Some(Recovery::Integrity)
+    );
 }

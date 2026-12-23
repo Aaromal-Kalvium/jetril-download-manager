@@ -1,0 +1,1 @@
+Upstream hyper-util 0.1.21 from the locked Cargo registry package, MIT license included. Jetril adds a Windows source pin hook in src/client/legacy/connect/http.rs and reexports it in connect/mod.rs. Reapply and test the hook on upgrades.

@@ -8,6 +8,7 @@
 //! reused between segments, TLS sessions resumed) with at most `connections()` requests at a
 //! time, since each worker has one request in flight.
 
+mod adaptive;
 use std::collections::HashSet;
 use std::fs::File;
 use std::io;
@@ -132,13 +133,18 @@ fn reserve_payload(
     overlap: u64,
 ) -> u64 {
     let grant = |old: u64| limit.saturating_sub(old).min(wanted);
-    spent
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
-            let n = grant(old);
-            (n > overlap).then_some(old + n)
-        })
-        .map(grant)
-        .unwrap_or(0)
+    // Keep the workspace's Rust 1.95 minimum while reserving across concurrent workers.
+    let mut old = spent.load(Ordering::Relaxed);
+    loop {
+        let n = grant(old);
+        if n <= overlap {
+            return 0;
+        }
+        match spent.compare_exchange_weak(old, old + n, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return n,
+            Err(actual) => old = actual,
+        }
+    }
 }
 #[test]
 fn concurrent_budget() {
@@ -193,11 +199,16 @@ pub struct Options {
     /// Options → Proxy / Socks → Network adapter (#35): the adapter every connection goes
     /// through, or none at all.
     pub route: crate::net::Route,
-    /// Optional second bound route for direct HTTP range requests.
+    /// Additional bound routes for direct HTTP range requests.
     pub extra_routes: Vec<crate::net::Route>,
-    /// Newly claimed segmented payload bytes by primary and secondary route.
+    /// Optional reservations on additional routes. The primary must be uncapped.
     pub calendar_reserves: Vec<Option<CalendarGrant>>,
     pub budgets: Vec<Option<(Arc<std::sync::atomic::AtomicU64>, u64)>>,
+    /// Relative preference for spare range workers. Missing entries mean 1.
+    pub route_weights: Vec<u8>,
+    /// Per-adapter pacing shared by concurrent downloads.
+    pub route_pacing: Vec<Arc<Limiter>>,
+    /// Newly claimed segmented payload bytes by primary and additional routes.
     pub route_bytes: Option<Arc<[std::sync::atomic::AtomicU64]>>,
     /// A service account that unlocks this download's link first (#44, `crate::unlock`): asked
     /// before the first request and when the direct link dies. Not in the resume state (like
@@ -322,6 +333,8 @@ impl Default for Options {
             extra_routes: Vec::new(),
             calendar_reserves: Vec::new(),
             budgets: Vec::new(),
+            route_weights: Vec::new(),
+            route_pacing: Vec::new(),
             route_bytes: None,
             unlocker: None,
             proxy: Proxy::None,
@@ -479,6 +492,7 @@ impl Error {
         matches!(
             self,
             Error::FileChanged
+                | Error::BadRange(_)
                 | Error::NoRanges
                 | Error::BadState(_)
                 | Error::Io(_)
@@ -1076,6 +1090,43 @@ impl Download {
         })
     }
 
+    /// Start from the desktop without blocking its frame on a sleeping disk.
+    pub fn start_or_resume(
+        req: Request,
+        state_file: PathBuf,
+        opts: Options,
+        kept: Option<KeptAnswer>,
+    ) -> Download {
+        Download::spawn(req.url.clone(), move |shared, cancel| {
+            let sh = shared.clone();
+            let body = async move {
+                let path = state_file.clone();
+                let saved = tokio::task::spawn_blocking(move || -> Result<_, Error> {
+                    if !path.try_exists()? {
+                        return Ok(None);
+                    }
+                    ResumeState::load(&path).map(Some).map_err(Error::BadState)
+                })
+                .await
+                .expect("resume reader panicked")?;
+                if cancel.is_cancelled() {
+                    return Err(Error::Cancelled);
+                }
+                if let Some(saved) = saved {
+                    if saved.url != req.url {
+                        return Err(Error::BadState("Resume data belongs to another URL".into()));
+                    }
+                    run_resume(saved, state_file, req.headers, opts, sh, cancel).await
+                } else if crate::ftp::is_ftp(&req.url) {
+                    run_fresh_ftp(req, opts, sh, cancel).await
+                } else {
+                    run_fresh(req, opts, sh, cancel, kept).await
+                }
+            };
+            run(body, shared)
+        })
+    }
+
     /// Continue a paused, cancelled or crashed download from its state file
     /// (`state::state_path(dest)`). `headers` are sent on every request (cookies etc. are not
     /// stored in the state file).
@@ -1106,7 +1157,7 @@ impl Download {
     {
         let cancel = CancellationToken::new();
         let shared = Arc::new(Shared {
-            stalled: Mutex::default(),
+            adaptive: Mutex::default(),
             view: Mutex::new(Snapshot {
                 state: State::Probing,
                 url,
@@ -1201,7 +1252,7 @@ pub async fn fetch(
 }
 
 struct Shared {
-    stalled: Mutex<StalledLanes>,
+    adaptive: Mutex<adaptive::Control>,
     view: Mutex<Snapshot>,
     /// What the download's client learnt of its server (#140); the look's when it went on
     /// from the look's answer.
@@ -1219,31 +1270,17 @@ struct Shared {
     held: std::sync::atomic::AtomicU64,
 }
 
-#[derive(Default)]
-struct StalledLanes(std::collections::HashMap<usize, std::time::Instant>);
-
-impl StalledLanes {
-    fn choose(&self, preferred: usize, now: std::time::Instant) -> usize {
-        if self.0.get(&preferred).is_some_and(|until| now < *until) {
-            0
-        } else {
-            preferred
-        }
-    }
-
-    fn pause(&mut self, lane: usize, now: std::time::Instant) {
-        self.0.insert(lane, now + Duration::from_secs(15));
-    }
+// Bound follow-up requests to about two seconds of work on this worker. The
+// planner still owns each interval and redistributes the unfinished tail.
+fn next_window(bytes: u64, elapsed: Duration) -> u64 {
+    ((bytes as f64 * 2. / elapsed.as_secs_f64().max(0.001)) as u64).clamp(1 << 20, 32 << 20)
 }
 
 #[test]
-fn stalled_lane_becomes_eligible_again() {
-    let now = std::time::Instant::now();
-    let mut lanes = StalledLanes::default();
-    lanes.pause(2, now);
-    assert_eq!(lanes.choose(2, now), 0);
-    assert_eq!(lanes.choose(1, now), 1);
-    assert_eq!(lanes.choose(2, now + Duration::from_secs(15)), 2);
+fn adaptive_range_bounds() {
+    assert_eq!(next_window(4096, Duration::from_secs(2)), 1 << 20);
+    assert_eq!(next_window(4 << 20, Duration::from_secs(1)), 8 << 20);
+    assert_eq!(next_window(32 << 20, Duration::from_millis(1)), 32 << 20);
 }
 
 impl Shared {
@@ -1691,6 +1728,7 @@ async fn run_fresh(
     cancel: CancellationToken,
     kept: Option<KeptAnswer>,
 ) -> Result<Outcome, Error> {
+    validate_primary(&opts)?;
     let mut opts = opts;
     // The first request had to give up the browser's User-Agent (#372).
     let mut asked_as_mdm = false;
@@ -1882,13 +1920,29 @@ async fn run_fresh(
                 let (resp, ..) =
                     get(&client0, final_url, headers, post.as_ref(), agent, cancel).await?;
                 let body = Body::Http(resp);
-                single_stream(body, &file, shared, opts.global.as_deref(), cancel).await?
+                single_stream(
+                    body,
+                    &file,
+                    shared,
+                    opts.global.as_deref(),
+                    opts.route_pacing.first().map(Arc::as_ref),
+                    cancel,
+                )
+                .await?
             }
             Err(e) => return Err(e),
         }
     } else {
         let body = Body::Http(resp);
-        single_stream(body, &file, shared, opts.global.as_deref(), cancel).await?
+        single_stream(
+            body,
+            &file,
+            shared,
+            opts.global.as_deref(),
+            opts.route_pacing.first().map(Arc::as_ref),
+            cancel,
+        )
+        .await?
     };
     verify_part(shared, &dest, checksum.as_ref()).await?;
     finish(shared, file, &dest, size, stamp)
@@ -2073,15 +2127,175 @@ async fn run_fresh_ftp(
                 *shared.planner.lock().unwrap() = None;
                 shared.view.lock().unwrap().resumable = Some(false);
                 let t = cancellable(cancel, site.open_at(0, Some(size))).await?;
-                single_stream(Body::Ftp(t), &file, shared, opts.global.as_deref(), cancel).await?
+                single_stream(
+                    Body::Ftp(t),
+                    &file,
+                    shared,
+                    opts.global.as_deref(),
+                    opts.route_pacing.first().map(Arc::as_ref),
+                    cancel,
+                )
+                .await?
             }
             Err(e) => return Err(e),
         }
     } else {
-        single_stream(first, &file, shared, opts.global.as_deref(), cancel).await?
+        single_stream(
+            first,
+            &file,
+            shared,
+            opts.global.as_deref(),
+            opts.route_pacing.first().map(Arc::as_ref),
+            cancel,
+        )
+        .await?
     };
     verify_part(shared, &dest, opts.checksum.as_ref()).await?;
     finish(shared, file, &dest, size, stamp)
+}
+
+// Use only the uncapped primary route. Preserve the original checkpoint until
+// finish: cancellation or a mismatch leaves every previously saved byte intact.
+async fn recover_full_response(
+    ctx: &Ctx,
+    cancel: &CancellationToken,
+    replacement: bool,
+) -> Result<(), Error> {
+    let target = ctx.target();
+    if ctx.ftp.is_some()
+        || target.post.is_some()
+        || !matches!(target.url.scheme(), "http" | "https")
+        || ctx.opts.budgets.first().is_some_and(Option::is_some)
+    {
+        return Err(Error::RangesUnavailable);
+    }
+    ctx.shared.event(if replacement {
+        "Checking replacement against saved bytes"
+    } else {
+        "Server ignored ranges. Checking a full response against saved bytes"
+    });
+    let (resp, ..) = get(
+        &ctx.client,
+        target.url,
+        target.headers,
+        None,
+        &ctx.opts.user_agent,
+        cancel,
+    )
+    .await?;
+    if !ctx.web_page_ok && is_web_page(resp.headers()) {
+        return Err(Error::GotWebPage);
+    }
+    if resp.status() != StatusCode::OK
+        || resp.content_length() != Some(ctx.size)
+        || (!replacement && !same_file(ctx, &resp))
+    {
+        return Err(Error::FileChanged);
+    }
+    let planner = ctx
+        .shared
+        .planner
+        .lock()
+        .unwrap()
+        .take()
+        .expect("resume planner");
+    let ranges = Arc::new(planner.save());
+    {
+        let mut view = ctx.shared.view.lock().unwrap();
+        view.connections.clear();
+        view.downloaded = planner.downloaded();
+    }
+    let result = checked_stream(ctx, Body::Http(resp), ranges, cancel).await;
+    if result.is_err() {
+        *ctx.shared.planner.lock().unwrap() = Some(planner);
+    }
+    result
+}
+
+async fn checked_stream(
+    ctx: &Ctx,
+    mut body: Body,
+    ranges: Arc<Vec<crate::planner::SavedSegment>>,
+    cancel: &CancellationToken,
+) -> Result<(), Error> {
+    let mut pos = 0u64;
+    ctx.shared.conn(0, |c| c.status = ConnStatus::Receiving);
+    while let Some(chunk) = tokio::select! {
+        _=cancel.cancelled()=>return Err(Error::Cancelled),
+        next=body.chunk()=>next?,
+    } {
+        let n = chunk.len() as u64;
+        if n > ctx.size - pos {
+            return Err(Error::FileChanged);
+        }
+        let paid = async {
+            ctx.shared.limiter.acquire(n).await;
+            if let Some(global) = &ctx.opts.global {
+                global.acquire(n).await;
+            }
+            if let Some(p) = ctx.opts.route_pacing.first() {
+                p.acquire(n).await;
+            }
+        };
+        tokio::select! {_=cancel.cancelled()=>return Err(Error::Cancelled),_=paid=>{}}
+        if let Some(counter) = ctx.opts.route_bytes.as_ref().and_then(|v| v.first()) {
+            counter.fetch_add(n, Ordering::Relaxed);
+        }
+        let file = ctx.file.clone();
+        let spans = ranges.clone();
+        let added = tokio::task::spawn_blocking(move || -> Result<u64, Error> {
+            let mut at = pos;
+            let mut added = 0;
+            let end = pos + n;
+            let first = spans.partition_point(|s| s.end <= pos);
+            for span in &spans[first..] {
+                if at == end {
+                    break;
+                }
+                let until = end.min(span.end);
+                let known = span.cursor.clamp(at, until);
+                if known > at
+                    && read_at(&file, at, (known - at) as usize)?
+                        != chunk[(at - pos) as usize..(known - pos) as usize]
+                {
+                    return Err(Error::FileChanged);
+                }
+                if known < until {
+                    write_all_at(
+                        &file,
+                        known,
+                        &chunk[(known - pos) as usize..(until - pos) as usize],
+                    )?;
+                    added += until - known;
+                }
+                at = until;
+            }
+            if at != end {
+                return Err(Error::ShortBody);
+            }
+            Ok(added)
+        })
+        .await
+        .expect("recovery writer panicked")?;
+        pos += n;
+        ctx.shared.view.lock().unwrap().downloaded += added;
+        ctx.shared.conn(0, |c| c.downloaded = pos);
+    }
+    if pos != ctx.size {
+        return Err(Error::ShortBody);
+    }
+    ctx.shared.conn(0, |c| c.status = ConnStatus::Finished);
+    Ok(())
+}
+
+fn validate_primary(opts: &Options) -> Result<(), Error> {
+    if opts.budgets.first().is_some_and(Option::is_some) {
+        return Err(Error::Net {
+            kind: NetKind::Connect,
+            cause: "An unlimited primary connection is required".into(),
+        });
+    }
+    Ok(())
 }
 
 async fn run_resume(
@@ -2092,6 +2306,7 @@ async fn run_resume(
     shared: Arc<Shared>,
     cancel: CancellationToken,
 ) -> Result<Outcome, Error> {
+    validate_primary(&opts)?;
     let mut opts = opts;
     if saved.asked_as_mdm
         && let Some(agent) = opts.agent_fallback.take()
@@ -2108,6 +2323,12 @@ async fn run_resume(
     let part = naming::part_path(&saved.dest);
     // A crash between the final rename and removing the state file: the download is complete.
     if !part.exists() && std::fs::metadata(&saved.dest).is_ok_and(|m| m.len() == saved.size) {
+        verify_path(
+            &shared,
+            saved.dest.clone(),
+            opts.checksum.as_ref().or(saved.checksum.as_ref()),
+        )
+        .await?;
         let _ = std::fs::remove_file(&state_file);
         shared.set_state(State::Completing);
         return Ok(Outcome {
@@ -2240,7 +2461,22 @@ async fn run_resume(
         .then(|| ctx.validators.lock().unwrap().last_modified.clone())
         .flatten()
         .and_then(|lm| httpdate::parse_http_date(&lm).ok());
-    segmented(ctx, saved, None).await?;
+    // A replacement may have a different host and validators. Never splice it
+    // into the previous representation based on a filename or length alone.
+    let replacement = saved.check_replacement;
+    let replay = if replacement {
+        true
+    } else {
+        match segmented(ctx.clone(), saved, None).await {
+            Ok(()) => false,
+            Err(Error::RangesUnavailable) => true,
+            Err(error) => return Err(error),
+        }
+    };
+    if replay {
+        recover_full_response(&ctx, &cancel, replacement).await?;
+    }
+    drop(ctx);
     verify_part(&shared, &dest, checksum.as_ref()).await?;
     finish(&shared, file, &dest, size, stamp)
 }
@@ -2277,8 +2513,8 @@ async fn refresh_final_url(
     if resp.status() != StatusCode::PARTIAL_CONTENT {
         return None;
     }
-    let (_, _, total) = parse_content_range(resp.headers()).ok()?;
-    (total == Some(size)).then(|| (resp.url().clone(), headers))
+    let range = parse_content_range(resp.headers()).ok()?;
+    (range == (0, 0, Some(size))).then(|| (resp.url().clone(), headers))
 }
 
 /// Check the finished part file against `hash` (at most two files at once: it reads them
@@ -2288,15 +2524,22 @@ async fn verify_part(
     dest: &Path,
     hash: Option<&crate::verify::Hash>,
 ) -> Result<(), Error> {
+    verify_path(shared, naming::part_path(dest), hash).await
+}
+
+async fn verify_path(
+    shared: &Shared,
+    path: PathBuf,
+    hash: Option<&crate::verify::Hash>,
+) -> Result<(), Error> {
     static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
     let Some(hash) = hash.cloned() else {
         return Ok(());
     };
     shared.set_state(State::Verifying);
     let _slot = SLOTS.acquire().await.map_err(|_| Error::Cancelled)?;
-    let part = naming::part_path(dest);
     let algo = hash.algo;
-    let ok = tokio::task::spawn_blocking(move || crate::verify::matches(&part, &hash))
+    let ok = tokio::task::spawn_blocking(move || crate::verify::matches(&path, &hash))
         .await
         .expect("verifier panicked")?;
     if ok {
@@ -2893,7 +3136,12 @@ async fn supervise(ctx: Arc<Ctx>, first: Option<Body>) -> Result<(), Error> {
     }
     // No more connections than the host is known to allow.
     let host = ctx.target().url.host_str().unwrap_or("").to_owned();
-    let learned = ctx.opts.host_limits.as_ref().and_then(|h| h.cap(&host));
+    let learned = ctx
+        .opts
+        .host_limits
+        .as_ref()
+        .filter(|_| ctx.extra_clients.is_empty())
+        .and_then(|h| h.cap(&host));
     let wanted = ctx.opts.connections();
     if let Some(cap) = learned.filter(|c| *c < wanted) {
         ctx.shared
@@ -2907,6 +3155,16 @@ async fn supervise(ctx: Arc<Ctx>, first: Option<Body>) -> Result<(), Error> {
     let size = ctx.shared.with_planner(|p| p.size());
     let by_size = u32::try_from(size.div_ceil(INITIAL_PIECE)).unwrap_or(u32::MAX);
     let max = max.min(by_size.max(1)).max(1);
+    ctx.shared
+        .adaptive
+        .lock()
+        .unwrap()
+        .configure(1 + ctx.extra_clients.len(), max as usize);
+    ctx.shared
+        .adaptive
+        .lock()
+        .unwrap()
+        .weights(&ctx.opts.route_weights);
     // A POST the server hasn't shown to take ranges: one connection, until a 206 says the
     // others may follow (a second POST may do the form's work twice).
     let mut held = ctx.wait_for_ranges;
@@ -2975,9 +3233,31 @@ async fn worker(ctx: Arc<Ctx>, id: WorkerId, mut first: Option<Body>) -> Result<
     let mut failures = 0u32;
     // Bytes this connection had received at its last failure: progress since resets the budget.
     let mut at_last_failure = 0u64;
+    let lanes = 1 + ctx.extra_clients.len();
+    let mut window = 4 << 20;
+    let mut previous_lane = None;
     loop {
         if ctx.cancel.is_cancelled() {
             return Err(Error::Cancelled);
+        }
+        if lanes > 1 && first.is_none() {
+            // Park excess workers between ranges, never while they own unflushed bytes.
+            loop {
+                let delay = ctx
+                    .shared
+                    .adaptive
+                    .lock()
+                    .unwrap()
+                    .wait(std::time::Instant::now());
+                let Some(delay) = delay else { break };
+                if ctx.shared.with_planner(|p| p.is_complete()) {
+                    return Ok(());
+                }
+                tokio::select! {
+                    _ = ctx.cancel.cancelled() => return Err(Error::Cancelled),
+                    _ = tokio::time::sleep(delay) => {}
+                }
+            }
         }
         let Some(a) = ctx.shared.with_planner(|p| p.assign(id, after.take())) else {
             ctx.shared.conn(id, |c| c.status = ConnStatus::Finished);
@@ -3013,13 +3293,28 @@ async fn worker(ctx: Arc<Ctx>, id: WorkerId, mut first: Option<Body>) -> Result<
         } else {
             a.written.min(ctx.opts.verify_overlap)
         };
-        let mut lane = ctx
-            .shared
-            .stalled
-            .lock()
-            .unwrap()
-            .choose(lane, std::time::Instant::now());
-        let mut to = a.to;
+        let mut lane = if lanes > 1 && !whole {
+            ctx.shared
+                .adaptive
+                .lock()
+                .unwrap()
+                .pick(lane, std::time::Instant::now())
+        } else {
+            lane
+        };
+        if previous_lane != Some(lane) {
+            window = 4 << 20;
+        }
+        // Leave a worker available to test a returning path instead of tying
+        // every worker to a multi-megabyte range on the surviving paths.
+        if failures > 0 && lanes > 1 {
+            window = window.min(512 << 10);
+        }
+        let mut to = if !whole && lanes > 1 {
+            a.to.min(a.from.saturating_add(window))
+        } else {
+            a.to
+        };
         let mut grant = None;
         if lane > 0
             && let Some(Some((spent, limit))) = ctx.opts.budgets.get(lane)
@@ -3036,10 +3331,42 @@ async fn worker(ctx: Arc<Ctx>, id: WorkerId, mut first: Option<Body>) -> Result<
             };
             if let Some(g) = &grant {
                 to = a.from + g.remaining;
-            } else {
-                lane = 0;
             }
         }
+        if lanes > 1 {
+            let assigned = {
+                let mut control = ctx.shared.adaptive.lock().unwrap();
+                let now = std::time::Instant::now();
+                let needs_grant = ctx.opts.budgets.get(lane).is_some_and(Option::is_some);
+                let chosen = if whole {
+                    Some(0)
+                } else if control.blocked(lane, now) || (needs_grant && grant.is_none()) {
+                    // A reservation belongs only to the route that issued it.
+                    control.pick_allowed(0, now, |i| {
+                        ctx.opts.budgets.get(i).is_none_or(Option::is_none)
+                    })
+                } else {
+                    Some(lane)
+                };
+                if let Some(i) = chosen {
+                    control.enter(i);
+                }
+                chosen
+            };
+            if assigned != Some(lane) {
+                drop(grant.take());
+            }
+            let Some(chosen) = assigned else {
+                ctx.shared.with_planner(|p| p.release(id));
+                tokio::select! {
+                    _ = ctx.cancel.cancelled() => return Err(Error::Cancelled),
+                    _ = tokio::time::sleep(Duration::from_millis(100)) => continue,
+                }
+            };
+            lane = chosen;
+        }
+        previous_lane = Some(lane);
+        let began = std::time::Instant::now();
         let result = match first.take() {
             Some(body) if a.from == 0 => Ok(body),
             Some(_) => Err(Error::BadRange(
@@ -3051,7 +3378,19 @@ async fn worker(ctx: Arc<Ctx>, id: WorkerId, mut first: Option<Body>) -> Result<
                 } else {
                     &ctx.client
                 };
-                request(&ctx, client, &target, a.from - overlap, to).await
+                let req = request(&ctx, client, &target, a.from - overlap, to);
+                if lanes > 1 {
+                    tokio::time::timeout(Duration::from_secs(3), req)
+                        .await
+                        .unwrap_or_else(|_| {
+                            Err(Error::Net {
+                                kind: NetKind::Timeout,
+                                cause: "range request timed out".into(),
+                            })
+                        })
+                } else {
+                    req.await
+                }
             }
         };
         let result = match result {
@@ -3060,10 +3399,12 @@ async fn worker(ctx: Arc<Ctx>, id: WorkerId, mut first: Option<Body>) -> Result<
                     &ctx,
                     id,
                     body,
-                    a.from,
-                    to,
-                    overlap,
-                    whole,
+                    ResponseRange {
+                        from: a.from,
+                        to,
+                        verify: overlap,
+                        whole,
+                    },
                     lane,
                     grant.as_mut(),
                 )
@@ -3071,6 +3412,14 @@ async fn worker(ctx: Arc<Ctx>, id: WorkerId, mut first: Option<Body>) -> Result<
             }
             Err(e) => Err(e),
         };
+        if lanes > 1 {
+            let mut control = ctx.shared.adaptive.lock().unwrap();
+            control.leave(lane);
+            if let Err(Error::Throttled(_, delay)) = &result {
+                control.throttle(lane, *delay, std::time::Instant::now());
+            }
+        }
+        let grant_was_unlimited = grant.is_none();
         drop(grant);
         match result {
             Ok(Some(end)) => {
@@ -3078,7 +3427,13 @@ async fn worker(ctx: Arc<Ctx>, id: WorkerId, mut first: Option<Body>) -> Result<
                 after = Some(end);
             }
             Ok(None) => {
-                // Preempted (another connection took the segment over): ask again.
+                // A bounded range ended or another connection took over.
+                if lanes > 1 && !whole && to < a.to {
+                    failures = 0;
+                    if grant_was_unlimited {
+                        window = next_window(to - a.from, began.elapsed());
+                    }
+                }
                 ctx.shared.with_planner(|p| p.release(id));
             }
             Err(Error::NoRanges) => {
@@ -3098,19 +3453,43 @@ async fn worker(ctx: Arc<Ctx>, id: WorkerId, mut first: Option<Body>) -> Result<
                 if e.is_fatal() {
                     return Err(e);
                 }
-                if lane > 0 && matches!(&e, Error::Http(h) if h.is_timeout() || h.is_connect()) {
-                    ctx.shared
-                        .stalled
-                        .lock()
-                        .unwrap()
-                        .pause(lane, std::time::Instant::now());
+                if lanes > 1
+                    && (matches!(&e, Error::Http(h) if h.is_body() || h.is_decode() || h.is_timeout() || h.is_connect())
+                        || matches!(
+                            &e,
+                            Error::ShortBody
+                                | Error::Net {
+                                    kind: NetKind::Timeout | NetKind::Lost,
+                                    ..
+                                }
+                        ))
+                {
+                    let now = std::time::Instant::now();
+                    if ctx.shared.adaptive.lock().unwrap().disconnect(lane, now) {
+                        let route = if lane == 0 {
+                            &ctx.opts.route
+                        } else {
+                            &ctx.opts.extra_routes[lane - 1]
+                        };
+                        ctx.shared.event(format!(
+                            "{} unavailable. Reassigning range",
+                            route.label().unwrap_or("Connection")
+                        ));
+                        // The planner rechecks overlap and reserves budgets on the next assignment.
+                        // If all routes failed, use the normal bounded retry policy below.
+                        if failures == 0 {
+                            failures = 1;
+                            continue;
+                        }
+                    }
+                }
+                if lanes > 1 && matches!(e, Error::Throttled(..)) && failures < ctx.opts.max_retries
+                {
+                    failures += 1;
                     ctx.shared.event(format!(
-                        "{} unavailable. Reassigning range (15 s cooldown)",
-                        ctx.opts.extra_routes[lane - 1]
-                            .label()
-                            .unwrap_or("Secondary connection")
+                        "Adapter {} throttled. Delaying requests on this adapter.",
+                        lane + 1
                     ));
-                    // Reacquire through the planner to preserve overlap checks and budgets.
                     continue;
                 }
                 // Shed: reconnect at once for the rest of the segment (not a failure).
@@ -3127,7 +3506,8 @@ async fn worker(ctx: Arc<Ctx>, id: WorkerId, mut first: Option<Body>) -> Result<
                 // others fill the cap. Below it the server most likely still counts a connection
                 // of ours that just closed (a shed or a split reconnects at once): retry as usual
                 // (benchmark 2026-10-29: retiring here left 50 MiB on one connection for 12 s).
-                if e.refused()
+                if lanes == 1
+                    && e.refused()
                     && others
                     && let Some(limits) = &ctx.opts.host_limits
                 {
@@ -3243,6 +3623,30 @@ async fn request(
     }
     match resp.status() {
         StatusCode::PARTIAL_CONTENT => {
+            let (start, last, total) = parse_content_range(resp.headers())?;
+            if start != from || last != to - 1 || total.is_some_and(|t| t != ctx.size) {
+                return Err(Error::BadRange(format!(
+                    "asked {from}-{}/{}, got {start}-{last}/{total:?}",
+                    to - 1,
+                    ctx.size
+                )));
+            }
+            // A 206 may omit the validator, but must not contradict the one sent.
+            if let Some(sent) = &if_range {
+                let key = if sent.as_bytes().first() == Some(&b'"') {
+                    header::ETAG
+                } else {
+                    header::LAST_MODIFIED
+                };
+                if resp
+                    .headers()
+                    .get_all(key)
+                    .iter()
+                    .any(|value| value != sent)
+                {
+                    return Err(Error::FileChanged);
+                }
+            }
             ctx.learn_ranges(true);
             ctx.range_answered.notify_one();
         }
@@ -3267,13 +3671,6 @@ async fn request(
             return Err(Error::Throttled(s, retry_after(resp.headers())));
         }
         s => return Err(Error::Status(s)),
-    }
-    let (start, _, total) = parse_content_range(resp.headers())?;
-    if start != from || total.is_some_and(|t| t != ctx.size) {
-        return Err(Error::BadRange(format!(
-            "asked {from}-{}, got {start}..",
-            to - 1
-        )));
     }
     Ok(Body::Http(resp))
 }
@@ -3349,6 +3746,27 @@ fn expects_web_page(dest: &Path, content_type: Option<&str>) -> bool {
         })
 }
 
+// The worker alone owns and commits the winning bytes. Dropping the other
+// read cannot leave a second writer or count the same progress twice.
+async fn tail_bytes(body: &mut Body, len: usize) -> Result<Bytes, Error> {
+    let mut data = Vec::with_capacity(len);
+    while data.len() < len {
+        let part = body.chunk().await?.ok_or(Error::ShortBody)?;
+        if part.len() > len - data.len() {
+            return Err(Error::BadRange("oversized tail".into()));
+        }
+        data.extend_from_slice(&part);
+    }
+    Ok(Bytes::from(data))
+}
+
+struct ResponseRange {
+    from: u64,
+    to: u64,
+    verify: u64,
+    whole: bool,
+}
+
 /// Stream a response into the file at `from`. `Some(end)` when the segment is complete,
 /// `None` when the segment was taken over by another connection.
 ///
@@ -3358,10 +3776,12 @@ async fn receive(
     ctx: &Ctx,
     id: WorkerId,
     mut body: Body,
-    from: u64,
-    to: u64,
-    mut verify: u64,
-    whole: bool,
+    ResponseRange {
+        from,
+        to,
+        mut verify,
+        whole,
+    }: ResponseRange,
     lane: usize,
     mut grant: Option<&mut PayloadGrant>,
 ) -> Result<Option<u64>, Error> {
@@ -3379,14 +3799,79 @@ async fn receive(
     let mut on_disk = Duration::ZERO;
     let mut received = 0u64;
     let mut checked = started;
+    let mut raced = false;
+    let mut credited = lane;
     loop {
+        let at = pos + buf.len() as u64;
+        let helper = if !raced
+            && verify == 0
+            && !ctx.extra_clients.is_empty()
+            && started.elapsed().saturating_sub(on_disk) > Duration::from_millis(750)
+            && ctx.ranges.load(Ordering::SeqCst) == RANGES_YES
+            && grant.is_none()
+            && ctx.shared.limiter.get().is_none()
+            && ctx.opts.global.as_ref().is_none_or(|g| g.get().is_none())
+            && ctx.shared.with_planner(|p| {
+                p.active_workers() == 1
+                    && p.size() - p.downloaded() <= BATCH as u64
+                    && p.room(id, at) == Some(to.saturating_sub(at))
+            })
+            && at < to
+            && to - at <= BATCH as u64
+            && (ctx.opts.checksum.is_some()
+                || ctx
+                    .validators
+                    .lock()
+                    .unwrap()
+                    .if_range(ctx.target().url.host_str())
+                    .is_some())
+        {
+            let now = std::time::Instant::now();
+            let c = ctx.shared.adaptive.lock().unwrap();
+            (0..1 + ctx.extra_clients.len()).find(|&i| {
+                i != lane
+                    && c.can_help()
+                    && !c.blocked(i, now)
+                    && ctx.opts.budgets.get(i).is_none_or(Option::is_none)
+            })
+        } else {
+            None
+        };
         let next = tokio::select! {
             _ = ctx.cancel.cancelled() => {
                 // Paused or stopped: keep what arrived (it is claimed, so it is ours to write).
                 flush(ctx, id, &mut pos, &mut buf).await?;
                 return Err(Error::Cancelled);
             }
-            n = body.chunk() => n,
+            n = async {
+                if let Some(other)=helper {
+                    raced=true;
+                    ctx.shared.event("Racing the last slow range on an idle adapter");
+                    let len=(to-at) as usize;
+                    let original=tail_bytes(&mut body,len);
+                    let challenger=async {
+                        let client=if other==0 {&ctx.client}else{&ctx.extra_clients[other-1]};
+                        let mut response=request(ctx,client,&ctx.target(),at,to).await?;
+                        tail_bytes(&mut response,len).await
+                    };
+                    tokio::pin!(original,challenger);
+                    tokio::select!{
+                        result=&mut original=>result.map(Some),
+                        result=&mut challenger=>match result {
+                            Ok(bytes)=>{credited=other;ctx.shared.conn(id,|c|c.lane=other);Ok(Some(bytes))}
+                            Err(e) if e.is_fatal()=>Err(e),
+                            Err(e)=>{
+                                if let Error::Throttled(_,delay)=e {
+                                    ctx.shared.adaptive.lock().unwrap().throttle(other,delay,std::time::Instant::now());
+                                }
+                                original.await.map(Some)
+                            }
+                        }
+                    }
+                }else{body.chunk().await}
+            } => n,
+            _ = tokio::time::sleep(Duration::from_secs(3)), if !ctx.extra_clients.is_empty() && ctx.ranges.load(Ordering::SeqCst)==RANGES_YES =>
+                Err(Error::Net { kind: NetKind::Timeout, cause: "range stream stalled".into() }),
         };
         let (ended, err) = match next {
             Ok(Some(mut chunk)) => {
@@ -3414,6 +3899,9 @@ async fn receive(
                     ctx.shared.limiter.acquire(want).await;
                     if let Some(g) = &ctx.opts.global {
                         g.acquire(want).await;
+                    }
+                    if let Some(p) = ctx.opts.route_pacing.get(credited) {
+                        p.acquire(want).await;
                     }
                 };
                 tokio::select! {
@@ -3448,6 +3936,9 @@ async fn receive(
                 // Claimed bytes can't be taken over, so a lost segment has an empty buffer.
                 let refund = |n: u64| {
                     ctx.shared.limiter.refund(n);
+                    if let Some(p) = ctx.opts.route_pacing.get(credited) {
+                        p.refund(n);
+                    }
                     if let Some(g) = &ctx.opts.global {
                         g.refund(n);
                     }
@@ -3459,7 +3950,8 @@ async fn receive(
                 if n < want {
                     refund(want - n);
                 }
-                if received == 0
+                if ctx.extra_clients.is_empty()
+                    && received == 0
                     && n > 0
                     && let Some(limits) = &ctx.opts.host_limits
                 {
@@ -3474,7 +3966,25 @@ async fn receive(
                 buf.extend_from_slice(&chunk[..n as usize]);
                 ctx.shared.held.fetch_add(n, Ordering::Relaxed);
                 received += n;
-                if let Some(counter) = ctx.opts.route_bytes.as_ref().and_then(|v| v.get(lane)) {
+                if !ctx.extra_clients.is_empty() && n > 0 {
+                    let rejoined = ctx.shared.adaptive.lock().unwrap().record(
+                        credited,
+                        n,
+                        std::time::Instant::now(),
+                    );
+                    if rejoined {
+                        let route = if credited == 0 {
+                            &ctx.opts.route
+                        } else {
+                            &ctx.opts.extra_routes[credited - 1]
+                        };
+                        ctx.shared.event(format!(
+                            "{} rejoined the download",
+                            route.label().unwrap_or("Connection")
+                        ));
+                    }
+                }
+                if let Some(counter) = ctx.opts.route_bytes.as_ref().and_then(|v| v.get(credited)) {
                     counter.fetch_add(n, Ordering::Relaxed);
                 }
                 if checked.elapsed() >= Duration::from_millis(500) {
@@ -3509,7 +4019,7 @@ async fn receive(
                 note_best(ctx, received, started.elapsed().saturating_sub(on_disk));
                 // A segment another connection shortened leaves an HTTP body far from its end
                 // (dropped); an FTP session is kept either way.
-                if err.is_none() && (pos >= to || matches!(body, Body::Ftp(_))) {
+                if !raced && err.is_none() && (pos >= to || matches!(body, Body::Ftp(_))) {
                     // Not past a stop (`stop_connections` waits for this connection).
                     tokio::select! {
                         _ = ctx.cancel.cancelled() => {}
@@ -3518,7 +4028,14 @@ async fn receive(
                 }
                 return Ok(Some(end));
             }
-            None if ended && err.is_none() && pos == to && lane > 0 => return Ok(None),
+            None if ended
+                && err.is_none()
+                && pos == to
+                && !whole
+                && !ctx.extra_clients.is_empty() =>
+            {
+                return Ok(None);
+            }
             None if ended => return Err(err.unwrap_or(Error::ShortBody)),
             None => {}
         }
@@ -3549,7 +4066,7 @@ fn note_best(ctx: &Ctx, received: u64, on_net: Duration) {
 fn should_shed(ctx: &Ctx, id: WorkerId, speed: u64, elapsed: Duration, at: u64) -> bool {
     let limited = ctx.shared.limiter.get().is_some()
         || ctx.opts.global.as_ref().is_some_and(|g| g.get().is_some());
-    if !ctx.opts.shed_slow || limited || elapsed < SHED_GRACE {
+    if !ctx.extra_clients.is_empty() || !ctx.opts.shed_slow || limited || elapsed < SHED_GRACE {
         return false;
     }
     let best = ctx.shared.best_speed.load(Ordering::Relaxed);
@@ -3572,12 +4089,20 @@ async fn flush(
         let file = ctx.file.clone();
         let at = *pos;
         let slow = ctx.opts.slow_flush.clone();
+        let write_started = std::time::Instant::now();
         let written = tokio::task::spawn_blocking(move || {
             let _waits_for_flush = slow.as_ref().map(|s| s.gate.read().unwrap());
             write_all_at(&file, at, &data)
         })
         .await
         .expect("writer panicked");
+        if !ctx.extra_clients.is_empty() {
+            ctx.shared
+                .adaptive
+                .lock()
+                .unwrap()
+                .disk(write_started.elapsed(), std::time::Instant::now());
+        }
         ctx.shared.held.fetch_sub(n, Ordering::Relaxed);
         written?;
     }
@@ -3592,6 +4117,7 @@ async fn single_stream(
     file: &Arc<File>,
     shared: &Arc<Shared>,
     global: Option<&Limiter>,
+    pacing: Option<&Limiter>,
     cancel: &CancellationToken,
 ) -> Result<u64, Error> {
     shared.conn(0, |c| c.status = ConnStatus::Receiving);
@@ -3608,6 +4134,9 @@ async fn single_stream(
             shared.limiter.acquire(chunk.len() as u64).await;
             if let Some(g) = global {
                 g.acquire(chunk.len() as u64).await;
+            }
+            if let Some(p) = pacing {
+                p.acquire(chunk.len() as u64).await;
             }
         };
         tokio::select! {
@@ -3671,15 +4200,39 @@ fn parse_content_range(h: &HeaderMap) -> Result<(u64, u64, Option<u64>), Error> 
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
     let bad = || Error::BadRange(raw.to_owned());
-    let rest = raw.strip_prefix("bytes ").ok_or_else(bad)?;
+    if h.get_all(header::CONTENT_RANGE).iter().count() != 1 {
+        return Err(bad());
+    }
+    let (unit, rest) = raw.split_once(' ').ok_or_else(bad)?;
+    if !unit.eq_ignore_ascii_case("bytes") {
+        return Err(bad());
+    }
+    let number = |v: &str| {
+        let v = v.trim();
+        if !v.bytes().all(|c| c.is_ascii_digit()) {
+            return Err(bad());
+        }
+        v.parse::<u64>().map_err(|_| bad())
+    };
     let (range, total) = rest.split_once('/').ok_or_else(bad)?;
     let (a, b) = range.split_once('-').ok_or_else(bad)?;
-    let a = a.trim().parse().map_err(|_| bad())?;
-    let b = b.trim().parse().map_err(|_| bad())?;
+    let (a, b) = (number(a)?, number(b)?);
     let total = match total.trim() {
         "*" => None,
-        t => Some(t.parse().map_err(|_| bad())?),
+        t => Some(number(t)?),
     };
+    let len = b
+        .checked_sub(a)
+        .and_then(|n| n.checked_add(1))
+        .ok_or_else(bad)?;
+    if total.is_some_and(|size| b >= size) {
+        return Err(bad());
+    }
+    for value in h.get_all(header::CONTENT_LENGTH) {
+        if number(value.to_str().map_err(|_| bad())?)? != len {
+            return Err(bad());
+        }
+    }
     Ok((a, b, total))
 }
 
@@ -3964,6 +4517,23 @@ mod tests {
             HeaderValue::from_static("bytes 5-9/*"),
         );
         assert_eq!(parse_content_range(&h).unwrap(), (5, 9, None));
+        h.insert(header::CONTENT_LENGTH, HeaderValue::from_static("6"));
+        assert!(parse_content_range(&h).is_err());
+        h.remove(header::CONTENT_LENGTH);
+        h.append(
+            header::CONTENT_RANGE,
+            HeaderValue::from_static("bytes 5-9/*"),
+        );
+        assert!(parse_content_range(&h).is_err());
+        for invalid in [
+            "bytes 9-5/*",
+            "bytes 0-9/9",
+            "bytes 0-18446744073709551615/*",
+            "bytes +1-3/4",
+        ] {
+            h.insert(header::CONTENT_RANGE, HeaderValue::from_static(invalid));
+            assert!(parse_content_range(&h).is_err());
+        }
         h.insert(
             header::CONTENT_RANGE,
             HeaderValue::from_static("items 0-1/2"),

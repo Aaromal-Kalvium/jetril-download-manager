@@ -17,7 +17,7 @@ use crate::model::{Category, category_folder};
 use crate::transfer::Imported;
 use crate::winui::{self, ButtonKind, LIGHT_BG, LIGHT_TEXT, fill_l as fill, r, text};
 
-const ROW: f32 = 18.0;
+const ROW: f32 = 24.0;
 /// The top of the window's last row of buttons (Add to queue, Start, Cancel).
 const BUTTONS_Y: f32 = 446.0;
 /// Links looked up at once, and at once from one host.
@@ -69,7 +69,11 @@ impl Origin {
     /// Where the link `url` named `name` (found on page `referer`) belongs.
     pub fn of(url: &Url, name: &str, referer: Option<&str>) -> Origin {
         let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
-        if let Some(v) = mdm_extract::volume_key(name) {
+        // Opaque host links can supply a volume name after #. Use the hint for
+        // grouping only, never as an instruction to rename or extract a file.
+        if let Some(v) =
+            mdm_extract::volume_key(name).or_else(|| mdm_extract::volume_key(&fragment_name(url)?))
+        {
             return Origin::Volumes { host, base: v.base };
         }
         if let Some(page) = referer.and_then(|r| Url::parse(r).ok())
@@ -148,6 +152,28 @@ pub struct Link {
 }
 
 impl Link {
+    fn replace_address(&mut self, url: Url) {
+        self.found = Imported {
+            url: url.to_string(),
+            private: self.found.private,
+            ..Default::default()
+        };
+        self.url = url;
+        self.size = None;
+        self.check = None;
+        self.browser_return = None;
+        self.state = LinkState::Unchecked;
+        self.on = false;
+    }
+
+    // Start, Add to queue and review recovery must always agree on the same set.
+    fn will_queue(&self, checks: bool, hide_pages: bool) -> bool {
+        self.on
+            && !(hide_pages && web_page(&self.name))
+            && !blocked(self)
+            && (!checks || self.state == LinkState::Online)
+    }
+
     fn resume_check(&mut self, focused: bool) -> bool {
         match (self.browser_return, focused) {
             (Some(_), false) => self.browser_return = Some(true),
@@ -208,6 +234,7 @@ pub struct Grabber {
     pub packages: Vec<Package>,
     pub links: Vec<Link>,
     source: String,
+    duplicates: usize,
     rows: winui::RowList,
     pub hide_pages: bool,
     /// The default folders (Options → Save to), as category_folder reads them.
@@ -230,8 +257,88 @@ pub fn batch_name(prefix: &str, name: &str, host: &str) -> String {
 }
 
 impl Grabber {
-    fn recheck_blocked(&mut self) {
-        for l in self.links.iter_mut().filter(|l| !l.known && blocked(l)) {
+    // Match by filename, never by position. Repeated names on either side are ambiguous.
+    fn paste_matches(&mut self, text: &str) -> String {
+        use std::collections::{HashMap, HashSet};
+        if !self.check_enabled {
+            return "Enable link checks before matching files.".into();
+        }
+        let mut targets = HashMap::new();
+        let mut seen = HashSet::new();
+        for (i, l) in self.links.iter().enumerate() {
+            seen.insert(address_key(&l.url));
+            let key = match_name(&l.url, &l.name);
+            targets
+                .entry(key)
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(i));
+        }
+        let mut candidates = HashMap::new();
+        let mut total = 0;
+        for line in text.lines().map(str::trim).filter(|s| !s.is_empty()) {
+            total += 1;
+            if total > 5000 {
+                return "Paste up to 5,000 file links at once.".into();
+            }
+            if line.len() > 16384 || line.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                continue;
+            }
+            let Some(url) = Url::parse(line).ok().filter(safe_web) else {
+                continue;
+            };
+            let url = file_share(url);
+            if !seen.insert(address_key(&url)) {
+                continue;
+            }
+            // The actual path must name a file. A fragment on a replacement is not proof.
+            let name = mdm_engine::naming::file_name(None, &url).to_ascii_lowercase();
+            if !name.contains('.') {
+                continue;
+            }
+            let Some(&Some(i)) = targets.get(&name) else {
+                continue;
+            };
+            let l = &self.links[i];
+            if !blocked(l) || l.known || (l.url.scheme() == "https" && url.scheme() != "https") {
+                continue;
+            }
+            candidates
+                .entry(i)
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(url));
+        }
+        let mut count = 0;
+        for (i, candidate) in candidates {
+            if let Some(url) = candidate {
+                self.links[i].replace_address(url);
+                count += 1;
+            }
+        }
+        format!("Matched {count} of {total}. Review and select verified files.")
+    }
+
+    fn retry_site(&mut self, index: usize) -> usize {
+        if !self.check_enabled || !safe_web(&self.links[index].url) {
+            return 0;
+        }
+        let origin = self.links[index].url.origin();
+        let mut count = 0;
+        for l in &mut self.links {
+            if !l.known && blocked(l) && safe_web(&l.url) && l.url.origin() == origin {
+                l.browser_return = None;
+                l.state = LinkState::Unchecked;
+                count += 1;
+            }
+        }
+        count
+    }
+
+    fn recheck_unresolved(&mut self) {
+        for l in self
+            .links
+            .iter_mut()
+            .filter(|l| !l.known && unsuccessful(l))
+        {
             l.state = LinkState::Unchecked;
             l.browser_return = None;
         }
@@ -298,13 +405,7 @@ impl Grabber {
             } else {
                 PathBuf::from(folder.trim())
             };
-            let part = key(&dir, &l.name).or_else(|| {
-                let hint = l.url.fragment()?;
-                if hint.contains(['/', '?', '#']) {
-                    return None;
-                }
-                key(&dir, hint)
-            });
+            let part = key(&dir, &l.name).or_else(|| key(&dir, &fragment_name(&l.url)?));
             if let Some((k, i)) = part {
                 let indices = sets.entry(k).or_default();
                 if !ready || (l.on && self.shows(l) && matches!(l.state, LinkState::Online)) {
@@ -377,10 +478,21 @@ impl Grabber {
     }
     fn mirrors(&self) -> Vec<String> {
         let mut files = std::collections::BTreeMap::new();
+        let mut aliases = std::collections::BTreeMap::new();
         for l in &self.links {
             let name = l.name.to_lowercase();
-            if mdm_extract::volume_key(&name).is_none() {
+            if name.trim().is_empty() {
                 continue;
+            }
+            let expected = self.packages[l.pkg]
+                .checks
+                .get(&l.name)
+                .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()));
+            if let Some(hash) = expected {
+                aliases
+                    .entry(hash.to_ascii_lowercase())
+                    .or_insert_with(std::collections::BTreeSet::new)
+                    .insert(name.clone());
             }
             let (count, sizes, hashes) = files
                 .entry((self.packages[l.pkg].folder.to_lowercase(), name))
@@ -389,7 +501,7 @@ impl Grabber {
                     std::collections::BTreeSet::new(),
                     std::collections::BTreeSet::new(),
                 ));
-            hashes.insert(self.packages[l.pkg].checks.get(&l.name));
+            hashes.insert(expected.map(|h| h.to_ascii_lowercase()));
             *count += 1;
             if let Some(size) = l.size {
                 sizes.insert(size);
@@ -412,6 +524,17 @@ impl Grabber {
                     }
                 )
             })
+            .chain(
+                aliases
+                    .into_values()
+                    .filter(|names| names.len() > 1)
+                    .map(|names| {
+                        format!(
+                            "Same expected SHA-256 under different names · {}",
+                            names.into_iter().collect::<Vec<_>>().join(", ")
+                        )
+                    }),
+            )
             .collect()
     }
     fn apply_filter(&mut self) {
@@ -576,6 +699,7 @@ impl Grabber {
             self.recovery_path = Some(path.to_owned());
         }
         self.current = links[0].pkg;
+        self.duplicates = 0;
         self.packages = packages;
         self.links = links;
         self.totals = totals.into_iter().collect();
@@ -593,6 +717,7 @@ impl Grabber {
             packages: Vec::new(),
             links: Vec::new(),
             source: String::new(),
+            duplicates: 0,
             rows: Default::default(),
             hide_pages,
             downloads,
@@ -623,11 +748,22 @@ impl Grabber {
     /// a link here already is not added again.
     pub fn add(&mut self, found: Vec<Imported>, source: String, known: impl Fn(&Url) -> bool) {
         let fresh = self.links.is_empty() && self.packages.is_empty();
-        for d in found {
+        let mut seen: std::collections::HashSet<_> =
+            self.links.iter().map(|l| address_key(&l.url)).collect();
+        let mut changed = std::collections::BTreeSet::new();
+        for mut d in found {
             let Ok(url) = Url::parse(&d.url) else {
                 continue;
             };
-            if self.links.iter().any(|l| same_address(&l.url, &url)) {
+            let url = if d.cookies.is_none() && d.referer.is_none() && !d.private {
+                let file = file_share(url);
+                d.url = file.to_string();
+                file
+            } else {
+                url
+            };
+            if !seen.insert(address_key(&url)) {
+                self.duplicates += 1;
                 continue;
             }
             let name = mdm_engine::naming::sanitize(&mdm_engine::naming::file_name(None, &url));
@@ -650,6 +786,9 @@ impl Grabber {
                 check: None,
                 browser_return: None,
             });
+            changed.insert(pkg);
+        }
+        for pkg in changed {
             self.settle(pkg);
         }
         if fresh
@@ -824,10 +963,57 @@ impl Grabber {
         }
     }
 
+    // An opaque link may only reveal its archive name in Content-Disposition.
+    // Never move a file into or out of a package the user has customized.
+    fn regroup_volume(&mut self, index: usize) -> Option<(usize, usize)> {
+        let link = &self.links[index];
+        let from = link.pkg;
+        let untouched = |p: &Package| {
+            !p.folder_set
+                && !p.extract_set
+                && p.password.is_empty()
+                && p.prefix.is_empty()
+                && p.checks.is_empty()
+                && p.name == p.origin.name()
+                && p.delete == self.delete_default
+        };
+        if link.known
+            || !matches!(
+                self.packages[from].origin,
+                Origin::Various | Origin::Page(_)
+            )
+            || !untouched(&self.packages[from])
+        {
+            return None;
+        }
+        let v = mdm_extract::volume_key(&link.name)?;
+        if v.base.is_empty() || v.kind == mdm_extract::VolumeKind::RarOld && v.index == 1 {
+            return None;
+        }
+        let origin = Origin::Volumes {
+            host: link.url.host_str()?.to_ascii_lowercase(),
+            base: v.base,
+        };
+        if self
+            .packages
+            .iter()
+            .any(|p| p.origin.same(&origin) && !untouched(p))
+        {
+            return None;
+        }
+        let to = self.package_for(origin);
+        self.links[index].pkg = to;
+        if self.current == from && !self.links.iter().any(|l| l.pkg == from) {
+            self.current = to;
+        }
+        Some((from, to))
+    }
+
     /// Answers that came: the server's name and size, or why the link is no good.
     fn take_answers(&mut self) {
-        let mut moved = Vec::new();
-        for l in &mut self.links {
+        let mut moved = std::collections::BTreeSet::new();
+        let mut named_links = Vec::new();
+        for (index, l) in self.links.iter_mut().enumerate() {
             let Some(slot) = &l.check else { continue };
             let Some(answer) = slot.lock().unwrap().take() else {
                 continue;
@@ -840,7 +1026,8 @@ impl Grabber {
                     let named = mdm_engine::naming::sanitize(&info.file_name);
                     if !named.is_empty() && named != l.name {
                         l.name = named;
-                        moved.push(l.pkg);
+                        named_links.push(index);
+                        moved.insert(l.pkg);
                     }
                 }
                 Err(state) => {
@@ -857,6 +1044,12 @@ impl Grabber {
                     }
                     l.state = state;
                 }
+            }
+        }
+        for index in named_links {
+            if let Some((from, to)) = self.regroup_volume(index) {
+                moved.extend([from, to]);
+                self.rows = Default::default();
             }
         }
         for k in moved {
@@ -884,12 +1077,8 @@ impl Grabber {
     }
 
     pub fn keep_unresolved(&mut self) -> bool {
-        self.links.retain(|l| {
-            !l.on
-                || (self.hide_pages && web_page(&l.name))
-                || blocked(l)
-                || (self.check_enabled && pending(l))
-        });
+        self.links
+            .retain(|l| !l.will_queue(self.check_enabled, self.hide_pages));
         self.rows = Default::default();
         if let Some(l) = self.links.first() {
             self.current = l.pkg;
@@ -905,13 +1094,7 @@ impl Grabber {
                 let links: Vec<(Imported, String, Option<u64>)> = self
                     .links
                     .iter()
-                    .filter(|l| {
-                        l.pkg == k
-                            && l.on
-                            && self.shows(l)
-                            && !blocked(l)
-                            && !(self.check_enabled && pending(l))
-                    })
+                    .filter(|l| l.pkg == k && l.will_queue(self.check_enabled, self.hide_pages))
                     .map(|l| (l.found.clone(), l.name.clone(), l.size))
                     .collect();
                 (!links.is_empty()).then(|| Picked {
@@ -935,14 +1118,48 @@ impl Grabber {
         if self.links.iter().any(|l| l.state == LinkState::Checking) {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
+        let tall = crate::dialogs::shown_size(ctx, [664., 650.])[1] >= 650.;
+        let extra = if tall { 64. } else { 0. };
         let out = window(
             ctx,
             "grabber",
             "Link grabber",
-            [640.0, BUTTONS_Y + 100.0],
+            [664.0, BUTTONS_Y + 140.0 + extra],
             true,
             LIGHT_BG(),
-            |ui, o| self.body(ui, o),
+            |ui, o| {
+                let p = ui.painter().clone();
+                let c = crate::theme::colors();
+                winui::text_font(
+                    &p,
+                    egui::FontId::new(18., egui::FontFamily::Name("Heading".into())),
+                    o.x + 23.,
+                    o.y + 27.,
+                    crate::i18n::t("Link grabber"),
+                    c.text,
+                );
+                let files = self.links.len();
+                let packages = self
+                    .links
+                    .iter()
+                    .map(|l| l.pkg)
+                    .collect::<std::collections::HashSet<_>>()
+                    .len();
+                let duplicates = if self.duplicates == 0 {
+                    String::new()
+                } else {
+                    format!("      {} duplicates skipped", self.duplicates)
+                };
+                winui::text_right(
+                    &p,
+                    o.x + 641.,
+                    o.y + 26.,
+                    &format!("{packages} packages      {files} links{duplicates}"),
+                    c.muted,
+                );
+                let o = o + vec2(12., 36.);
+                self.body(ui, o, extra)
+            },
         );
         if !matches!(out, Outcome::Open)
             || self.last_check.is_none_or(|t| t.elapsed().as_secs() >= 2)
@@ -957,15 +1174,15 @@ impl Grabber {
         }
     }
 
-    fn body(&mut self, ui: &mut Ui, o: Pos2) -> Outcome<bool> {
+    fn body(&mut self, ui: &mut Ui, o: Pos2, extra: f32) -> Outcome<bool> {
         let focused = ui.input(|i| i.viewport().focused);
         for link in &mut self.links {
             if !self.check_enabled {
                 link.browser_return = None;
-            } else if let Some(focused) = focused {
-                if link.resume_check(focused) {
-                    ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
-                }
+            } else if let Some(focused) = focused
+                && link.resume_check(focused)
+            {
+                ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
             }
         }
         let p = ui.painter().clone();
@@ -1091,6 +1308,10 @@ impl Grabber {
                         .ok()
                         .and_then(|s| manifest(&s))
                     {
+                        Some(map) if self.links.iter().any(|l| {
+                            let old=self.packages[l.pkg].checks.get(&l.name);
+                            old.zip(map.get(&l.name)).is_some_and(|(a,b)|!a.eq_ignore_ascii_case(b))
+                        }) => "Checksum conflict. Kept the previously imported values.".into(),
                         Some(map) => {
                             let mut count = 0;
                             for l in &self.links {
@@ -1101,14 +1322,14 @@ impl Grabber {
                                     count += 1;
                                 }
                             }
-                            format!("{count} matching filenames · verified on download")
+                            format!("{count} matching filenames · will verify after download")
                         }
                         None => "Invalid or conflicting checksums".into(),
                     };
                 }
                 ui.small(&self.rule_note);
-                if self.check_enabled && ui.button("Recheck blocked or expired links").clicked() {
-                    self.recheck_blocked();
+                if self.check_enabled && ui.button("Retry unresolved links").clicked() {
+                    self.recheck_unresolved();
                     ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
                 }
                 if ui.button("Select only matches").clicked() {
@@ -1116,15 +1337,13 @@ impl Grabber {
                 }
                 ui.separator();
                 ui.label("Folder changes apply to whole packages with selected files.");
-                if ui.button("Choose folder for selected packages…").clicked() {
-                    if let Some(path) = rfd::FileDialog::new().pick_folder() {
+                if ui.button("Choose folder for selected packages…").clicked() && let Some(path) = rfd::FileDialog::new().pick_folder() {
                         for l in self.links.iter().filter(|l| l.on) {
                             self.rule_folder = path.display().to_string();
                             let p = &mut self.packages[l.pkg];
                             p.folder = path.display().to_string();
                             p.folder_set = true;
                         }
-                    }
                 }
             });
         self.rule_open = open;
@@ -1179,11 +1398,11 @@ impl Grabber {
             "grabber-source",
         );
         let sets = self.part_sets();
-        let shift = if sets.is_empty() {
+        let mirrors = self.mirrors();
+        let shift = if sets.is_empty() && mirrors.is_empty() {
             0.0
         } else {
             let ready = self.parts(true);
-            let mirrors = self.mirrors();
             let mut gaps = mirrors.clone();
             gaps.extend(self.gaps());
             for (k, indices) in &sets {
@@ -1196,7 +1415,7 @@ impl Grabber {
                 egui::RichText::new("Archive parts · Check totals and numbering…")
             } else {
                 egui::RichText::new(format!(
-                    "Check archive parts ({} warnings) · {}",
+                    "Check mirrors and parts ({}) · {}",
                     gaps.len(),
                     gaps[0]
                 ))
@@ -1212,7 +1431,7 @@ impl Grabber {
                 self.parts_open = true;
             }
             let mut opened = self.parts_open;
-            egui::Window::new("Archive parts").open(&mut opened).default_width(420.0).vscroll(true).max_height(365.0).show(ui.ctx(),|ui|{
+            egui::Window::new("Mirrors and archive parts").open(&mut opened).default_width(420.0).vscroll(true).max_height(365.0).show(ui.ctx(),|ui|{
                 ui.label("Checks filenames in this review (including unchecked links) and the download list for the same folder. File contents and availability are not verified.");
                 ui.label("Set the expected total to check the final part. Zero means unknown.");
                 for warning in &mirrors {ui.label(warning);}
@@ -1234,11 +1453,56 @@ impl Grabber {
             self.parts_open = opened;
             24.0
         };
+        let shift = if self.check_enabled {
+            let mut counts = [0usize; 6];
+            for l in self.links.iter().filter(|l| !l.known) {
+                let i = if pending(l) {
+                    1
+                } else {
+                    match l.state {
+                        LinkState::Online => 0,
+                        LinkState::Offline(_) => 2,
+                        LinkState::Expired => 3,
+                        LinkState::Verify | LinkState::NeedsLogin | LinkState::Page => 4,
+                        _ => 5,
+                    }
+                };
+                counts[i] += 1;
+            }
+            let [ready, waiting, offline, expired, browser, attention] = counts;
+            let y = 30.0 + shift;
+            let summary = format!(
+                "Ready {ready}    Pending {waiting}    Offline {offline}    Expired {expired}    Browser {browser}    Retry {attention}"
+            );
+            ui.put(
+                Rect::from_min_size(o + vec2(11.0, y), vec2(488.0, 22.0)),
+                egui::Label::new(summary.as_str()).truncate(),
+            )
+            .on_hover_text(summary);
+            if offline + expired + browser + attention > 0
+                && ui
+                    .put(
+                        Rect::from_min_size(o + vec2(501.0, y), vec2(128.0, 22.0)),
+                        egui::Button::new("Retry unresolved"),
+                    )
+                    .clicked()
+            {
+                self.recheck_unresolved();
+                ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
+            }
+            shift + 24.0
+        } else {
+            shift
+        };
         self.list(
             ui,
-            Rect::from_min_size(o + vec2(11.0, 30.0 + shift), vec2(618.0, 258.0 - shift)),
+            Rect::from_min_size(
+                o + vec2(11.0, 30.0 + shift),
+                vec2(618.0, 258.0 + extra - shift),
+            ),
         );
 
+        let o = o + vec2(0., extra);
         // Under the list: Hide web pages, the count, Check all / Uncheck all.
         let mut hide = self.hide_pages;
         // i18n: Link grabber check box (IDM's "Hide HTML files"): links to web pages are not shown
@@ -1290,12 +1554,25 @@ impl Grabber {
             .selected
             .and_then(|k| self.visible_rows().get(k).copied());
         let target = match selected {
-            Some(Row::Link(i)) if blocked(&self.links[i]) => Some(i),
-            _ => self.links.iter().position(blocked),
+            Some(Row::Link(i)) if blocked(&self.links[i]) && !self.links[i].known => Some(i),
+            _ => self.links.iter().position(|l| blocked(l) && !l.known),
         };
         let at =
             |x: f32, y: f32, w: f32| Rect::from_min_size(o + vec2(x, BUTTONS_Y + y), vec2(w, 22.0));
         if let Some(i) = target {
+            if self.check_enabled && ui.put(at(531.0, 23.0, 91.0), egui::Button::new("Retry site"))
+                .on_hover_text("Recheck only blocked links on this exact site. Ready, queued and rate-limited files stay unchanged.")
+                .clicked() {
+                let count = self.retry_site(i);
+                self.recovery_error = format!("Rechecking {count} blocked links. Review results before downloading.");
+                ui.ctx().request_repaint();
+            }
+            if ui.put(at(357.0,23.0,167.0),egui::Button::new("Paste matching links"))
+                .on_hover_text("Replace blocked files by unique filename. Copy one direct URL per line. Review matches before selecting them.")
+                .clicked() {
+                self.recovery_error = self.paste_matches(&crate::clipboard_text().unwrap_or_default());
+                ui.ctx().request_repaint();
+            }
             let l = &mut self.links[i];
             ui.put(
                 at(12.0, 0.0, 610.0),
@@ -1331,21 +1608,21 @@ impl Grabber {
                 let replacement = if paste {
                     crate::clipboard_text().and_then(|s| {
                         let s = s.trim();
-                        if s.chars().any(char::is_whitespace) {
+                        if s.len() > 16384 || s.chars().any(|c| c.is_whitespace() || c.is_control())
+                        {
                             return None;
                         }
-                        Url::parse(s).ok().filter(safe_web)
+                        Url::parse(s)
+                            .ok()
+                            .filter(safe_web)
+                            .filter(|url| l.url.scheme() != "https" || url.scheme() == "https")
                     })
                 } else {
                     Some(l.url.clone())
                 };
                 if let Some(url) = replacement {
                     if paste {
-                        l.found.url = url.to_string();
-                        l.found.cookies = None;
-                        l.found.referer = None;
-                        l.found.user_agent = None;
-                        l.url = url;
+                        l.replace_address(file_share(url));
                     }
                     l.browser_return = None;
                     l.state = LinkState::Unchecked;
@@ -1354,17 +1631,17 @@ impl Grabber {
                     self.recovery_error.clear();
                     ui.ctx().request_repaint();
                 } else {
-                    self.recovery_error = "Copy one HTTP(S) file link.".into();
+                    self.recovery_error =
+                        "Copy one valid file link. HTTPS links require an HTTPS replacement."
+                            .into();
                 }
             }
-            ui.put(
-                at(357.0, 23.0, 265.0),
-                egui::Label::new(&self.recovery_error),
-            );
-            let hint = if l.browser_return.is_some() {
+            let hint = if !self.recovery_error.is_empty() {
+                self.recovery_error.as_str()
+            } else if l.browser_return.is_some() {
                 "Complete verification and return here. Jetril will recheck this link once."
             } else if self.check_enabled {
-                "Open page to verify. Auto-retry on return. Still blocked? Paste a reusable file URL."
+                "Verify in your browser. For several files, use Copy links then Paste matching links."
             } else {
                 "Enable link checks for automatic retry."
             };
@@ -1372,15 +1649,39 @@ impl Grabber {
         } else {
             ui.put(
                 at(12.0, 23.0, 610.0),
-                egui::Label::new(
-                    "Links still being checked stay here when you start the selected files.",
-                ),
+                egui::Label::new(if self.recovery_error.is_empty() {
+                    "Unresolved links stay here for review when you start a download."
+                } else {
+                    self.recovery_error.as_str()
+                }),
             );
         }
-        let any = self
+        let ready = self
             .links
             .iter()
-            .any(|l| l.on && self.shows(l) && !blocked(l) && !(self.check_enabled && pending(l)));
+            .filter(|l| l.will_queue(self.check_enabled, self.hide_pages))
+            .count();
+        let any = ready > 0;
+        p.rect_filled(
+            r(o, 11., BUTTONS_Y + 63., 618., 1.),
+            0,
+            crate::theme::colors().group_line,
+        );
+        let summary = if ready == 0 {
+            "No files selected for the queue".to_owned()
+        } else {
+            format!("Ready to queue   {ready} / {}", self.links.len())
+        };
+        winui::fit(
+            ui,
+            &p,
+            o.x + 12.,
+            o.y + BUTTONS_Y + 84.,
+            &summary,
+            winui::MUTED(),
+            o.x + 302.,
+            "queue-summary",
+        );
         let kind = |default: bool| match (any, default) {
             (false, _) => ButtonKind::Disabled,
             (true, true) => ButtonKind::Default,
@@ -1488,12 +1789,12 @@ impl Grabber {
                 ROW,
                 &mut st,
                 |ui, clip, k, row, look| {
-                    let top = row.top();
+                    let top = row.top() + (ROW - 18.) / 2.;
                     match rows[k] {
                         Row::Pkg(n) => {
                             let pk = &packages[n];
                             let x = row.left() + 6.0;
-                            let arrow = Rect::from_min_size(pos2(x, top), vec2(14.0, ROW));
+                            let arrow = Rect::from_min_size(pos2(x, row.top()), vec2(14.0, ROW));
                             if ui
                                 .interact(
                                     winui::rect(arrow),
@@ -1700,13 +2001,20 @@ impl Grabber {
         let enabled = has(self.current);
         // i18n: Link grabber: the box that edits the selected package
         let caption = crate::i18n::t("Package");
-        let cw = winui::text_width(&p, caption);
+        let cw = winui::text_width_font(&p, winui::tahoma_bold(), caption);
         winui::group_box(
             &p,
             r(o, 11.0, 330.0, 618.0, 106.0),
             Some((o.x + 18.0, o.x + 22.0 + cw)),
         );
-        text(&p, o.x + 20.0, o.y + 334.0, caption, LIGHT_TEXT());
+        winui::text_font(
+            &p,
+            winui::tahoma_bold(),
+            o.x + 20.0,
+            o.y + 334.0,
+            caption,
+            LIGHT_TEXT(),
+        );
         let mut blank = (String::new(), String::new(), String::new(), false, false);
         let pk = self.packages.get_mut(self.current).filter(|_| enabled);
         let (name, folder, password, extract, delete) = match pk {
@@ -1844,15 +2152,58 @@ impl Grabber {
     }
 }
 
-/// Two addresses for one file: the same but for case in the host, a default port or a
-/// `#fragment`.
-fn same_address(a: &Url, b: &Url) -> bool {
-    let norm = |u: &Url| {
-        let mut u = u.clone();
-        u.set_fragment(None);
-        u
-    };
-    norm(a) == norm(b)
+fn fragment_name(url: &Url) -> Option<String> {
+    let hint = url.fragment()?;
+    let lower = hint.to_ascii_lowercase();
+    if !hint.contains('.')
+        || hint.contains(['/', '\\', '?', '=', '#'])
+        || lower.contains("%2f")
+        || lower.contains("%5c")
+    {
+        return None;
+    }
+    let mut file = url.clone();
+    file.set_path(hint);
+    Some(mdm_engine::naming::file_name(None, &file))
+}
+
+fn match_name(url: &Url, name: &str) -> String {
+    fragment_name(url)
+        .as_deref()
+        .unwrap_or(name)
+        .to_ascii_lowercase()
+}
+
+// Only rewrite ordinary HTTPS file shares. Keep folder links and signed queries intact.
+fn file_share(mut url: Url) -> Url {
+    if !safe_web(&url) || url.scheme() != "https" || url.port().is_some() {
+        return url;
+    }
+    let path: Vec<_> = url.path().split('/').collect();
+    match url.host_str() {
+        Some("www.dropbox.com" | "dropbox.com")
+            if matches!(path.as_slice(), ["", "s", _, _] | ["", "scl", "fi", _, _])
+                && path[1..].iter().all(|v| !v.is_empty()) =>
+        {
+            let mut query: Vec<_> = url
+                .query()
+                .unwrap_or_default()
+                .split('&')
+                .filter(|v| !v.is_empty() && !matches!(v.split('=').next(), Some("dl" | "raw")))
+                .collect();
+            query.push("dl=1");
+            let query = query.join("&");
+            url.set_query(Some(&query));
+        }
+        _ => return mdm_engine::sites::repository_file(&url).unwrap_or(url),
+    }
+    url
+}
+
+fn address_key(url: &Url) -> Url {
+    let mut key = url.clone();
+    key.set_fragment(None);
+    key
 }
 
 /// What looking a link up found, as its row says it.
@@ -1887,8 +2238,14 @@ fn safe_web(url: &Url) -> bool {
 fn manifest(text: &str) -> Option<std::collections::BTreeMap<String, String>> {
     let mut out = std::collections::BTreeMap::new();
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let line = line.trim_start_matches('\u{feff}').trim();
+        if line.starts_with('#') {
+            continue;
+        }
         let (hash, name) = line.split_once(char::is_whitespace)?;
-        let name = name.trim_start().trim_start_matches('*');
+        let name = name.trim_start();
+        let name = name.strip_prefix('*').unwrap_or(name);
+        let name = name.strip_prefix("./").unwrap_or(name);
         if name.is_empty() || hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
         }
@@ -1900,7 +2257,7 @@ fn manifest(text: &str) -> Option<std::collections::BTreeMap<String, String>> {
             return None;
         }
     }
-    Some(out)
+    (!out.is_empty()).then_some(out)
 }
 fn blocked(l: &Link) -> bool {
     matches!(
@@ -1908,6 +2265,14 @@ fn blocked(l: &Link) -> bool {
         LinkState::Verify | LinkState::Page | LinkState::NeedsLogin | LinkState::Expired
     )
 }
+fn unsuccessful(l: &Link) -> bool {
+    blocked(l)
+        || matches!(
+            l.state,
+            LinkState::Offline(_) | LinkState::Busy | LinkState::Failed(_)
+        )
+}
+
 fn pending(l: &Link) -> bool {
     !l.known && matches!(l.state, LinkState::Unchecked | LinkState::Checking)
 }
@@ -1928,8 +2293,137 @@ pub fn state_of(e: &mdm_engine::Error) -> LinkState {
     }
 }
 
+#[cfg(all(test, windows))]
+impl Grabber {
+    pub(crate) fn crash_batch(&mut self, dir: &std::path::Path, phase: &str) -> Vec<Picked> {
+        self.check_enabled = false; // Queue only. No network access.
+        if phase == "unsaved" {
+            let found = (0..500)
+                .map(|n| Imported {
+                    url: format!("https://example.invalid/file{n:03}.bin"),
+                    referer: Some(format!("https://example.invalid/group{}", n / 250)),
+                    ..Default::default()
+                })
+                .collect();
+            self.add(found, String::new(), |_| false);
+            assert_eq!(self.packages.len(), 2);
+            for (k, p) in self.packages.iter_mut().enumerate() {
+                p.folder = dir.join(k.to_string()).display().to_string();
+                p.folder_set = true;
+            }
+            for (n, link) in self.links.iter_mut().enumerate() {
+                link.on = n % 5 != 0;
+            }
+            self.checkpoint().unwrap();
+        } else {
+            let path = Self::latest_in(&Self::recovery_dir().unwrap()).unwrap();
+            self.load_review(&path).unwrap();
+        }
+        let restored = phase == "restore" || phase == "verify";
+        let mut seen = std::collections::HashSet::new();
+        for l in &self.links {
+            let n: usize = l.name[4..7].parse().unwrap();
+            assert!(seen.insert(n) && n < 500);
+            assert_eq!(
+                PathBuf::from(&self.packages[l.pkg].folder),
+                dir.join((n / 250).to_string())
+            );
+            let already_added = restored && n < 250 && !n.is_multiple_of(5);
+            assert_eq!(l.on, !n.is_multiple_of(5) && !already_added);
+            assert_eq!(
+                l.known, already_added,
+                "queued link must stay excluded from batch filters"
+            );
+        }
+        assert_eq!(self.links.len(), if phase == "verify" { 300 } else { 500 });
+        let picks = self.picked();
+        if phase == "verify" {
+            self.tick_package(0);
+            assert_eq!(self.links.iter().filter(|l| l.on).count(), 50);
+            self.apply_filter();
+            assert_eq!(self.links.iter().filter(|l| l.on).count(), 100);
+            assert!(self.links.iter().all(|l| !l.known || !l.on));
+        }
+        picks
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn file_share_rules() {
+        let resolve = |u: &str| file_share(Url::parse(u).unwrap()).to_string();
+        assert_eq!(
+            resolve("https://www.dropbox.com/scl/fi/id/a.zip?dl=0&rlkey=x%2By&raw=1"),
+            "https://www.dropbox.com/scl/fi/id/a.zip?rlkey=x%2By&dl=1"
+        );
+        assert_eq!(
+            resolve("https://github.com/user/repo/blob/main/A%20B.zip#L1"),
+            "https://github.com/user/repo/raw/main/A%20B.zip"
+        );
+        for u in [
+            "https://github.com.evil.test/user/repo/blob/main/a",
+            "https://www.dropbox.com/scl/fo/id/folder?dl=0",
+            "https://github.com/user/repo/blob/main/a?token=x",
+            "https://user:pass@dropbox.com/s/id/f.zip",
+        ] {
+            assert_eq!(resolve(u), u);
+        }
+    }
+
+    #[test]
+    fn verified_batch_only_matches_unique_blocked_files() {
+        let mut g = grabber();
+        g.check_enabled = true;
+        g.add(
+            [
+                "x#part01.rar",
+                "part02.rar",
+                "a/file.zip",
+                "b/file.zip",
+                "ready.pdf",
+                "private.iso",
+                "busy.bin",
+            ]
+            .into_iter()
+            .map(|s| link(&format!("https://old.test/{s}"), Some("https://old.test/")))
+            .collect(),
+            String::new(),
+            |_| false,
+        );
+        for l in &mut g.links {
+            l.state = LinkState::Verify;
+            l.on = false;
+            l.found.cookies = Some("session=old".into());
+        }
+        g.links[0].found.private = true;
+        g.links[4].state = LinkState::Online;
+        g.links[4].on = true;
+        g.links[6].state = LinkState::Checking;
+        let before = g.links[0].pkg;
+        let text = "https://new.test/part02.rar?token=1\nhttps://new.test/PART01.rar\nhttps://new.test/file.zip\nhttps://new.test/ready.pdf\nhttp://new.test/private.iso\nhttps://new.test/busy.bin\nhttps://user:test@new.test/private.iso";
+        assert!(g.paste_matches(text).starts_with("Matched 2 of 7"));
+        assert_eq!(g.links[0].pkg, before);
+        assert!(
+            g.links[0].found.private
+                && g.links[0].found.cookies.is_none()
+                && g.links[0].found.referer.is_none()
+        );
+        assert_eq!(g.links[1].found.url, "https://new.test/part02.rar?token=1");
+        assert_eq!(g.to_check().len(), 2);
+        assert!(g.links[..2].iter().all(|l| !l.on));
+        assert!(
+            g.links[2..]
+                .iter()
+                .all(|l| l.url.host_str() == Some("old.test"))
+        );
+        assert!(g.links[4].on);
+        assert!(
+            g.paste_matches("https://a.test/private.iso\nhttps://b.test/private.iso")
+                .starts_with("Matched 0")
+        );
+    }
+
     #[test]
     fn manifest_and_expiry() {
         let digest = "a".repeat(64);
@@ -1943,6 +2437,41 @@ mod tests {
             LinkState::Expired
         );
     }
+    #[test]
+    fn retry_only_blocked_on_exact_site() {
+        let mut g = Grabber::new(PathBuf::new(), vec![], true, false);
+        g.check_enabled = true;
+        g.add(
+            vec![
+                link("https://a.org/a.zip", None),
+                link("https://a.org/b.zip", None),
+                link("https://a.org/c.zip", None),
+                link("https://a.org/d.zip", None),
+                link("https://a.org/e.zip", None),
+                link("https://a.org:8443/f.zip", None),
+                link("https://other.org/g.zip", None),
+                link("http://a.org/h.zip", None),
+            ],
+            String::new(),
+            |_| false,
+        );
+        for l in &mut g.links {
+            l.state = LinkState::Verify;
+        }
+        g.links[0].state = LinkState::NeedsLogin;
+        g.links[1].state = LinkState::Expired;
+        g.links[1].on = false;
+        g.links[2].state = LinkState::Online;
+        g.links[3].state = LinkState::Busy;
+        g.links[4].known = true;
+        assert_eq!(g.retry_site(0), 2);
+        assert!(pending(&g.links[0]) && pending(&g.links[1]) && !g.links[1].on);
+        assert!(matches!(g.links[2].state, LinkState::Online));
+        assert!(matches!(g.links[3].state, LinkState::Busy));
+        assert!(g.links[4..].iter().all(blocked));
+        assert_eq!(g.retry_site(0), 0);
+    }
+
     #[test]
     fn selective_recheck_preserves_choices() {
         let mut g = Grabber::new(PathBuf::new(), vec![], false, false);
@@ -1960,10 +2489,33 @@ mod tests {
         g.links[1].state = LinkState::Verify;
         g.links[1].known = true;
         g.links[2].state = LinkState::Online;
-        g.recheck_blocked();
+        g.recheck_unresolved();
         assert!(!g.links[0].on && matches!(g.links[0].state, LinkState::Unchecked));
         assert!(g.links[1].known && matches!(g.links[1].state, LinkState::Verify));
         assert!(matches!(g.links[2].state, LinkState::Online));
+    }
+
+    #[test]
+    fn reliability_regular_mirrors_and_manifest() {
+        let mut g = Grabber::new(PathBuf::new(), vec![], false, false);
+        g.add(
+            vec![
+                link("https://a.org/demo.iso", None),
+                link("https://b.org/demo.iso", None),
+                link("https://c.org/other.img", None),
+            ],
+            String::new(),
+            |_| false,
+        );
+        assert!(g.mirrors().iter().any(|m| m.starts_with("Possible mirror")));
+        let digest = "B".repeat(64);
+        let input = format!("# release\n{digest}  ./demo.iso\n{digest} *other.img");
+        let checks = manifest(&input).unwrap();
+        for pkg in &mut g.packages {
+            pkg.checks = checks.clone();
+        }
+        assert!(g.mirrors().iter().any(|m| m.contains("different names")));
+        assert!(manifest(&format!("{input}\n{}  demo.iso", "a".repeat(64))).is_none());
     }
 
     #[test]
@@ -2058,6 +2610,91 @@ mod tests {
         g.load_review(&path).unwrap();
         assert_eq!(g.totals[&key], 4);
     }
+    #[test]
+    fn server_filenames_group_only_untouched_packages() {
+        let mut g = grabber();
+        g.add(
+            ["1", "2", "3", "3"]
+                .iter()
+                .map(|v| link(&format!("https://example.org/{v}"), None))
+                .collect(),
+            String::new(),
+            |_| false,
+        );
+        assert_eq!(g.duplicates, 1);
+        for idx in 0..3 {
+            let answer = mdm_engine::ProbeInfo {
+                final_url: g.links[idx].url.clone(),
+                file_name: format!("movie.part{}.rar", idx + 1),
+                size: Some(20),
+                server: None,
+            };
+            g.checking(idx, Arc::new(Mutex::new(Some(Ok(answer)))));
+            if idx == 2 {
+                g.packages[0].folder_set = true;
+            }
+            g.take_answers();
+        }
+        assert_eq!(g.links[0].pkg, g.links[1].pkg);
+        assert_eq!(g.packages[g.links[0].pkg].name, "movie");
+        assert_eq!(g.links[2].pkg, 0);
+    }
+
+    #[test]
+    fn multipart_batches_keep_separate_packages() {
+        let mut g = grabber();
+        let mut inputs = Vec::new();
+        for i in 1..=250 {
+            for series in ["Blue%20Sky", "İstanbul"] {
+                let key = inputs.len();
+                inputs.push(link(
+                    &format!("https://fuckingfast.co/{key:012}#{series}.part{i:03}.rar"),
+                    None,
+                ));
+            }
+        }
+        inputs.push(inputs[0].clone());
+        g.add(inputs, String::new(), |_| false);
+        assert_eq!(g.links.len(), 500);
+        assert_eq!(g.packages.len(), 2);
+        assert_eq!(g.packages[0].name, "Blue Sky");
+        assert_eq!(g.packages[1].name, "İstanbul");
+        assert!(g.gaps().is_empty());
+        assert!(g.packages.iter().all(|p| !p.extract));
+        for l in &mut g.links {
+            l.state = LinkState::Online;
+        }
+        g.tick_package(0);
+        let picked = g.picked();
+        assert_eq!(picked.len(), 1);
+        assert_eq!(picked[0].links.len(), 250);
+        assert_eq!(picked[0].name, "İstanbul");
+        assert!(
+            fragment_name(&Url::parse("https://example.org/id#a%2fb.part1.rar").unwrap()).is_none()
+        );
+    }
+
+    #[test]
+    fn public_archive_batch_groups_all_parts() {
+        let mut g = grabber();
+        let mut manifest = include_str!("../../engine/tests/live_archives.tsv").lines();
+        let rev = manifest.next().unwrap();
+        let inputs = manifest
+            .map(|row| {
+                let path = row.split('\t').next().unwrap();
+                link(
+                    &format!("https://github.com/adamhathcock/sharpcompress/blob/{rev}/{path}"),
+                    None,
+                )
+            })
+            .collect();
+        g.add(inputs, String::new(), |_| false);
+        assert_eq!(g.links.len(), 44);
+        assert_eq!(g.packages.len(), 7);
+        assert!(g.gaps().is_empty());
+        assert!(g.links.iter().all(|l| l.url.path().contains("/raw/")));
+    }
+
     #[test]
     fn archive_name_hints() {
         let mut g = Grabber::new(PathBuf::new(), vec![], true, false);
@@ -2168,10 +2805,13 @@ mod tests {
                     }
                 }
                 let path = first.split_whitespace().nth(1).unwrap();
-                let status = if path == "/verify" {
-                    "403 Forbidden\r\ncf-mitigated: challenge"
-                } else {
-                    "200 OK"
+                let status = match path {
+                    "/verify" => "403 Forbidden\r\ncf-mitigated: challenge",
+                    "/busy" => "429 Too Many Requests",
+                    "/offline" => "404 Not Found",
+                    "/gone" => "410 Gone",
+                    "/denied" => "403 Forbidden",
+                    _ => "200 OK",
                 };
                 let _ = write!(
                     socket,
@@ -2188,14 +2828,16 @@ mod tests {
         let mut g = Grabber::new(dir.path().to_owned(), vec![], true, false);
         g.check_enabled = true;
         g.add(
-            ["a.zip", "verify", "b.zip"]
-                .iter()
-                .map(|name| link(&format!("http://{addr}/{name}"), None))
-                .collect(),
+            [
+                "a.zip", "verify", "b.zip", "busy", "offline", "gone", "denied",
+            ]
+            .iter()
+            .map(|name| link(&format!("http://{addr}/{name}"), None))
+            .collect(),
             String::new(),
             |_| false,
         );
-        for i in 0..3 {
+        for i in 0..g.links.len() {
             let result = rt
                 .block_on(mdm_engine::probe(
                     g.links[i].url.clone(),
@@ -2207,6 +2849,14 @@ mod tests {
         }
         g.take_answers();
         assert_eq!(g.links[1].state, LinkState::Verify);
+        assert_eq!(g.links[3].state, LinkState::Busy);
+        assert_eq!(g.links[4].state, LinkState::Offline(404));
+        assert_eq!(g.links[5].state, LinkState::Expired);
+        assert_eq!(g.links[6].state, LinkState::NeedsLogin);
+        // Even selecting all must not enqueue an unsuccessful check.
+        for l in &mut g.links {
+            l.on = true;
+        }
         let picked = g.picked();
         assert_eq!(picked.iter().map(|p| p.links.len()).sum::<usize>(), 2);
         for (item, name, _) in picked.into_iter().flat_map(|p| p.links) {
@@ -2222,7 +2872,35 @@ mod tests {
             assert_eq!(std::fs::read(path).unwrap(), url.path().as_bytes());
         }
         assert!(g.keep_unresolved());
-        assert_eq!(g.links.len(), 1);
+        assert_eq!(g.links.len(), 5);
+        g.links[0].name = "fresh.zip".into();
+        g.links[3].name = "other.zip".into();
+        let report = g.paste_matches(&format!("http://{addr}/other.zip\nhttp://{addr}/fresh.zip"));
+        assert!(report.starts_with("Matched 2"));
+        let checks = g.to_check();
+        assert_eq!(checks.len(), 2);
+        for (i, url, found) in checks {
+            assert_eq!(url.as_str(), found.url);
+            let result = rt
+                .block_on(mdm_engine::probe(
+                    url,
+                    Default::default(),
+                    &Default::default(),
+                ))
+                .map_err(|e| state_of(&e));
+            g.checking(i, Arc::new(Mutex::new(Some(result))));
+        }
+        g.take_answers();
+        assert!(g.picked().is_empty());
+        for i in [0, 3] {
+            assert_eq!(g.links[i].state, LinkState::Online);
+            g.links[i].on = true;
+        }
+        assert_eq!(g.picked().iter().map(|p| p.links.len()).sum::<usize>(), 2);
+        assert!(g.keep_unresolved());
+        assert_eq!(g.links.len(), 3);
+        g.recheck_unresolved();
+        assert!(g.links.iter().all(pending));
         drop(std::net::TcpStream::connect(addr).unwrap());
         server.join().unwrap();
     }
@@ -2415,60 +3093,5 @@ mod tests {
             g.checking(i, Arc::default());
         }
         assert!(g.to_check().is_empty());
-    }
-}
-
-#[cfg(all(test, windows))]
-impl Grabber {
-    pub(crate) fn crash_batch(&mut self, dir: &std::path::Path, phase: &str) -> Vec<Picked> {
-        self.check_enabled = false; // Queue only. No network access.
-        if phase == "unsaved" {
-            let found = (0..500)
-                .map(|n| Imported {
-                    url: format!("https://example.invalid/file{n:03}.bin"),
-                    referer: Some(format!("https://example.invalid/group{}", n / 250)),
-                    ..Default::default()
-                })
-                .collect();
-            self.add(found, String::new(), |_| false);
-            assert_eq!(self.packages.len(), 2);
-            for (k, p) in self.packages.iter_mut().enumerate() {
-                p.folder = dir.join(k.to_string()).display().to_string();
-                p.folder_set = true;
-            }
-            for (n, link) in self.links.iter_mut().enumerate() {
-                link.on = n % 5 != 0;
-            }
-            self.checkpoint().unwrap();
-        } else {
-            let path = Self::latest_in(&Self::recovery_dir().unwrap()).unwrap();
-            self.load_review(&path).unwrap();
-        }
-        let restored = phase == "restore" || phase == "verify";
-        let mut seen = std::collections::HashSet::new();
-        for l in &self.links {
-            let n: usize = l.name[4..7].parse().unwrap();
-            assert!(seen.insert(n) && n < 500);
-            assert_eq!(
-                PathBuf::from(&self.packages[l.pkg].folder),
-                dir.join((n / 250).to_string())
-            );
-            let already_added = restored && n < 250 && n % 5 != 0;
-            assert_eq!(l.on, n % 5 != 0 && !already_added);
-            assert_eq!(
-                l.known, already_added,
-                "queued link must stay excluded from batch filters"
-            );
-        }
-        assert_eq!(self.links.len(), if phase == "verify" { 300 } else { 500 });
-        let picks = self.picked();
-        if phase == "verify" {
-            self.tick_package(0);
-            assert_eq!(self.links.iter().filter(|l| l.on).count(), 50);
-            self.apply_filter();
-            assert_eq!(self.links.iter().filter(|l| l.on).count(), 100);
-            assert!(self.links.iter().all(|l| !l.known || !l.on));
-        }
-        picks
     }
 }

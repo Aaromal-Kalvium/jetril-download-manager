@@ -247,7 +247,7 @@ pub fn banner(
     // `r` gives the rect where it is on screen (mirrored in RTL): the logo at the start side.
     p.rect_filled(r(o, 0.0, 0.0, w, h), 0.0, FIELD());
     fill_l(p, o.x, o.y + h, o.x + w - 1.0, o.y + h, FIELD_EDGE());
-    egui::Image::new(egui::include_image!("../assets/icons/app/mdm-48.png"))
+    egui::Image::new(egui::include_image!("../assets/icons/app/jetril-48.png"))
         .paint_at(ui, r(o, 18.0, 18.0, 48.0, 48.0));
     // The headline on one line: cut with "..." at the far edge (a long translation), whole on
     // hover.
@@ -1175,10 +1175,10 @@ fn window_edges(p: &Painter) -> (f32, f32) {
 pub fn full_on_hover(
     ui: &Ui,
     rect: Rect,
-    salt: impl std::hash::Hash + std::fmt::Debug,
+    widget_key: impl std::hash::Hash + std::fmt::Debug,
     full: &str,
 ) {
-    let id = ui.scope_id().with(("full-text", salt));
+    let id = ui.scope_id().with(("full-text", widget_key));
     ui.interact(rect, id, egui::Sense::hover())
         .on_hover_text(full);
 }
@@ -1537,10 +1537,14 @@ pub fn row_list(
 
 /// Text that opens or does something when clicked: link colour, underlined under the pointer.
 /// `label` is English (translated here).
-pub fn link(ui: &Ui, p: &Painter, x: f32, baseline: f32, label: &str, salt: &str) -> bool {
+pub fn link(ui: &Ui, p: &Painter, x: f32, baseline: f32, label: &str, widget_key: &str) -> bool {
     let rect = text(p, x, baseline, crate::i18n::t(label), LINK());
     let resp = ui
-        .interact(rect, ui.scope_id().with(("link", salt)), Sense::click())
+        .interact(
+            rect,
+            ui.scope_id().with(("link", widget_key)),
+            Sense::click(),
+        )
         .on_hover_cursor(egui::CursorIcon::PointingHand);
     expose(&resp, egui::Role::Link, crate::i18n::t(label), true, None);
     // A Tab stop shows that it has the keys.
@@ -1565,7 +1569,7 @@ pub fn why_disabled(resp: Response, disabled: bool, reason: &str) -> Response {
 }
 
 /// [`text_fit`] that shows the whole text on hover whenever it cut it: the one way to draw a
-/// line that may not fit (no caller can forget the hover). `salt` tells the lines apart.
+/// line that may not fit (no caller can forget the hover). `widget_key` tells the lines apart.
 #[allow(clippy::too_many_arguments)]
 pub fn fit(
     ui: &Ui,
@@ -1575,11 +1579,11 @@ pub fn fit(
     s: &str,
     color: Color32,
     right: f32,
-    salt: impl std::hash::Hash + std::fmt::Debug,
+    widget_key: impl std::hash::Hash + std::fmt::Debug,
 ) -> Rect {
     let (rect, cut) = text_fit(p, x, baseline, s, color, right);
     if cut {
-        full_on_hover(ui, rect, salt, s);
+        full_on_hover(ui, rect, widget_key, s);
     }
     rect
 }
@@ -1595,12 +1599,12 @@ pub fn fit_middle(
     s: &str,
     color: Color32,
     right: f32,
-    salt: impl std::hash::Hash + std::fmt::Debug,
+    widget_key: impl std::hash::Hash + std::fmt::Debug,
 ) -> Rect {
     let shown = ellipsize_middle(p, &tahoma(), s, (right - x).max(0.0));
     let rect = text(p, x, baseline, &shown, color);
     if shown != s {
-        full_on_hover(ui, rect, salt, s);
+        full_on_hover(ui, rect, widget_key, s);
     }
     rect
 }
@@ -1611,11 +1615,15 @@ pub fn fit_middle(
 pub fn copyable(
     ui: &Ui,
     rect: Rect,
-    salt: impl std::hash::Hash + std::fmt::Debug,
+    widget_key: impl std::hash::Hash + std::fmt::Debug,
     text: &str,
     cut: bool,
 ) -> Response {
-    let resp = ui.interact(rect, ui.scope_id().with(("copyable", salt)), pointer_only());
+    let resp = ui.interact(
+        rect,
+        ui.scope_id().with(("copyable", widget_key)),
+        pointer_only(),
+    );
     copy_menu(&resp, text);
     if cut { resp.on_hover_text(text) } else { resp }
 }
@@ -3211,6 +3219,9 @@ pub fn group_box(p: &Painter, rc: Rect, gap: Option<(f32, f32)>) {
         }
         None => hline(p, l, rr, t, GROUP_LINE()),
     }
+    if crate::theme::jetril() && gap.is_some() {
+        return;
+    }
     vline(p, l, t, b, GROUP_LINE());
     vline(p, rr, t, b, GROUP_LINE());
     hline(p, l, rr, b, GROUP_LINE());
@@ -3812,6 +3823,11 @@ struct Face {
 /// A button's colours for `kind` in `state`, from `c` (a theme's variant). The states are
 /// decided here, once for every button: the pressed one flattens its bottom edge.
 fn button_colors(kind: ButtonKind, state: State, c: &crate::palette::Palette) -> Face {
+    let kind = if crate::theme::jetril() && kind == ButtonKind::Default {
+        ButtonKind::Accent
+    } else {
+        kind
+    };
     button_colors_in(kind, state, c, crate::theme::current().controls.button)
 }
 
@@ -4115,7 +4131,7 @@ crate::theme::themed! {
 /// check boxes and of the check lists (Options → Browsers, Sounds).
 /// A check box in a list's row ([`row_list`]): its 13 × 13 box at English `at`, ticked by a
 /// click (hot and pressed as any check box), not a Tab stop of its own (the list is: Space
-/// ticks the selected row). `salt` names the item, so the box stays its own while the list
+/// ticks the selected row). `widget_key` names the item, so the box stays its own while the list
 /// scrolls. True when clicked.
 pub fn row_check(
     ui: &Ui,
@@ -4123,12 +4139,12 @@ pub fn row_check(
     at: Pos2,
     on: &mut bool,
     label: &str,
-    salt: impl std::hash::Hash + std::fmt::Debug,
+    widget_key: impl std::hash::Hash + std::fmt::Debug,
 ) -> bool {
     let rc = rect(Rect::from_min_size(at, vec2(13.0, 13.0)));
     let resp = ui.interact(
         rc.expand(2.0),
-        widget_id(ui, ("row-check", salt)),
+        widget_id(ui, ("row-check", widget_key)),
         pointer_only(),
     );
     if resp.clicked() {
@@ -4627,9 +4643,9 @@ pub fn auto_repeat(ui: &Ui, resp: &Response) -> bool {
 /// radio button, tab or list row whether it is on. Our controls are painted by hand, so egui
 /// can't tell otherwise. Call right after the control's `interact`, before any tooltip.
 /// A line of text a window paints (a status, an error) made readable too: a screen reader and UI
-/// Automation find it as static text at `rc`, by `salt`, with `text` as it reads (no mnemonic).
-pub fn readable(ui: &Ui, rc: Rect, salt: impl std::hash::Hash + std::fmt::Debug, text: &str) {
-    let resp = ui.interact(rc, widget_id(ui, ("readable", salt)), Sense::hover());
+/// Automation find it as static text at `rc`, by `widget_key`, with `text` as it reads (no mnemonic).
+pub fn readable(ui: &Ui, rc: Rect, widget_key: impl std::hash::Hash + std::fmt::Debug, text: &str) {
+    let resp = ui.interact(rc, widget_id(ui, ("readable", widget_key)), Sense::hover());
     let text = text.to_owned();
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &text));
 }
@@ -4968,6 +4984,10 @@ pub fn radio_keys(ui: &Ui, group: &[Response]) -> Option<usize> {
 /// white line 1 px longer so it covers the far end.
 pub fn etched_h(p: &Painter, x: f32, y: f32, w: f32) {
     let x = rect(Rect::from_min_size(pos2(x, y), vec2(w, 2.0))).left();
+    if crate::theme::jetril() {
+        hline(p, x, x + w - 1., y, GROUP_LINE());
+        return;
+    }
     hline(p, x, x + w - 2.0, y, ETCH_SHADOW());
     px(p, x + w - 1.0, y, ETCH_LIGHT());
     hline(p, x, x + w - 1.0, y + 1.0, ETCH_LIGHT());
@@ -5079,11 +5099,13 @@ pub fn tabs_light(
     );
     fill(&p, l, t, rr, b, LIGHT_PAGE());
     hline(&p, l, rr, t, border);
-    hline(&p, l, rr, b, border);
-    vline(&p, l, t, b, border);
-    vline(&p, rr, t, b, border);
-    fill(&p, rr + 1.0, t, rr + 2.0, b + 1.0, shadow);
-    hline(&p, l, rr + 2.0, b + 1.0, shadow);
+    if !crate::theme::jetril() {
+        hline(&p, l, rr, b, border);
+        vline(&p, l, t, b, border);
+        vline(&p, rr, t, b, border);
+        fill(&p, rr + 1.0, t, rr + 2.0, b + 1.0, shadow);
+        hline(&p, l, rr + 2.0, b + 1.0, shadow);
+    }
     // (selected range, unselected range, label x, label shown), from the client origin.
     type Placed = ((f32, f32), (f32, f32), f32, String);
     let placed: Vec<Placed> = if tabs.iter().all(|t| crate::i18n::t(t.label) == t.label) {
@@ -5161,15 +5183,31 @@ pub fn tabs_light(
         } else {
             shadow
         };
-        fill(&p, x0, y0, x1, t, face);
-        hline(&p, x0 + 1.0, x1 - 1.0, y0, border);
-        vline(&p, x0, y0 + 1.0, t, border);
-        vline(&p, x1, y0 + 1.0, t, border);
-        if sel {
-            // Open at the bottom: the pane's top line stops at the tab.
-            hline(&p, x0 + 1.0, x1 - 1.0, t, LIGHT_PAGE());
+        if crate::theme::jetril() {
+            if resp.hovered() {
+                fill(&p, x0, y0, x1, t - 1., crate::theme::colors().button_hot);
+            }
+            if sel {
+                fill(
+                    &p,
+                    x0 + 2.,
+                    t - 1.,
+                    x1 - 2.,
+                    t,
+                    crate::theme::colors().accent,
+                );
+            }
         } else {
-            hline(&p, x0, x1, t, border);
+            fill(&p, x0, y0, x1, t, face);
+            hline(&p, x0 + 1.0, x1 - 1.0, y0, border);
+            vline(&p, x0, y0 + 1.0, t, border);
+            vline(&p, x1, y0 + 1.0, t, border);
+            if sel {
+                // Open at the bottom: the pane's top line stops at the tab.
+                hline(&p, x0 + 1.0, x1 - 1.0, t, LIGHT_PAGE());
+            } else {
+                hline(&p, x0, x1, t, border);
+            }
         }
         let base = if sel {
             rc.top() + 13.0
@@ -5177,7 +5215,17 @@ pub fn tabs_light(
             rc.top() + 15.0
         };
         let full = crate::i18n::t(tab.label);
-        let drawn = text(&p, o.x + label_x, base, shown, LIGHT_TEXT());
+        let drawn = text(
+            &p,
+            o.x + label_x,
+            base,
+            shown,
+            if sel && crate::theme::jetril() {
+                crate::theme::colors().accent
+            } else {
+                LIGHT_TEXT()
+            },
+        );
         // Over the tab's face (drawn before it, the face hid it).
         show_focus(ui, &resp, hit.shrink(2.0));
         if shown != full {
@@ -6116,7 +6164,7 @@ pub mod caption {
             } else {
                 pos2(rect.left() + 16.0, rect.center().y)
             };
-            egui::Image::new(egui::include_image!("../assets/icons/app/mdm-32.png"))
+            egui::Image::new(egui::include_image!("../assets/icons/app/jetril-32.png"))
                 .paint_at(ui, Rect::from_center_size(icon_c.round(), vec2(16.0, 16.0)));
         }
         let font = if st.bold {

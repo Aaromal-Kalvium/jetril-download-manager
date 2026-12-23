@@ -1,0 +1,24 @@
+{
+  "manifest_version": 3,
+  "name": "Jetril Link Grabber",
+  "description": "Send links from a page or highlighted text to Jetril for review, copy them or save a text list.",
+  "version": "1.4.0",
+  "background": {"service_worker": "capture-worker.js"},
+  "permissions": [
+    "activeTab",
+    "scripting",
+    "clipboardWrite",
+    "nativeMessaging"
+  ],
+  "icons": {
+    "16": "icons/icon-16.png",
+    "32": "icons/icon-32.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Grab links for Jetril"
+  },
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAvUV5CbtPwold7WXEeq0rHoB6fPv2C0RNpu4wbdvgLp1nz+n1g+jpdazdodrjaPZunmF9+RCrsO3KSljIVA6D5uFEETZgWA0nl0pWOXEQ319ntH+Z4XGNn9cgWjqfv+6VrW7IA6SSceMhKPcv1evgWzeIZ1rVp4dxegL+FGHhOFbpYy9UngvEhhWOEKrEOQ9JCuwvCuz+PuVt/8pn9aTnvWSG+EjZQi1RlhoyA1q1XPBSHJOQOs/OoqhQQifLS688ayQbKnK7n95iHrZUEEQS4zeCA21xOkJJ4w9T/i1R3MFp/0Di7zQ5pwzK/0MUn/Zg2DqYyyIuZkbxImelfmzSFQIDAQAB"
+}

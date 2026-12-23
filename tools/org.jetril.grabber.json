@@ -1,0 +1,7 @@
+{
+  "name": "org.jetril.grabber",
+  "description": "Open selected links for review in Jetril",
+  "path": "jetril-bridge.exe",
+  "type": "stdio",
+  "allowed_origins": ["chrome-extension://amaonhgmjcofafhbccphljcjeipeaagi/"]
+}

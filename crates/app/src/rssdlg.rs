@@ -411,6 +411,9 @@ impl RssWindow {
     }
 
     fn rules_page(&mut self, ui: &mut Ui, o: Pos2, store: &mut Store) -> Option<Act> {
+        #[cfg(test)]
+        ui.ctx()
+            .data_mut(|data| data.insert_temp(egui::Id::unique("rss-rule-origin"), o));
         let p = ui.painter().clone();
         let mut act = None;
         self.rules.name = crate::i18n::t("Download rules");
@@ -835,12 +838,11 @@ mod tests {
         for _ in 0..3 {
             pass(&mut store, Vec::new());
         }
-        let caption = if crate::dialogs::drawn_captions() {
-            crate::winui::caption::CAPTION_H
-        } else {
-            0.0
-        };
-        let at = pos2(500.0, caption + y + 11.0);
+        // Click the box center in the rendered viewport, including theme insets and scroll.
+        let origin = ctx
+            .data(|data| data.get_temp::<Pos2>(egui::Id::unique("rss-rule-origin")))
+            .unwrap();
+        let at = r(origin, 380.0, y, 360.0, 22.0).center();
         let button = |pressed| Event::PointerButton {
             pos: at,
             button: PointerButton::Primary,

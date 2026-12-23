@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Jetril Link Grabber</title>
+<link rel="stylesheet" href="popup.css"></head>
+<body>
+<header><img src="icons/icon-48.png" width="34" height="34" alt=""><strong>Jetril</strong><span>Link Grabber</span>
+<button id="refresh" aria-label="Scan again" title="Scan again"><svg viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2 6M20 4v7h-7"/></svg></button></header>
+<main>
+<div class="tabs"><button id="page" aria-pressed="true">Whole page</button><button id="highlight" aria-pressed="false">Selection</button><button id="buttons" aria-pressed="false" title="Download controls found on this page">File buttons</button></div>
+<div class="filters"><label><svg viewBox="0 0 24 24"><circle cx="10" cy="10" r="6.5"/><path d="m15 15 6 6"/></svg>
+<input type="search" id="search" placeholder="Search name or URL" aria-label="Search name or URL"></label>
+<select id="kind" aria-label="File type"><option value="">All types</option><option value="new" disabled>New links</option><option>Archives</option><option>Media</option><option>Documents</option><option>Installers</option><option>Torrents</option><option>Other</option></select></div>
+<div class="bar"><label><input type="checkbox" id="all">Select shown</label><span id="count"></span></div>
+<div id="list"></div>
+<div id="empty" hidden></div>
+</main>
+<footer><div id="status" role="status">Scanning…</div>
+<div class="actions"><button id="save" disabled>Save .txt</button><button id="copy" disabled>Copy links</button><button id="send" disabled>Send to Jetril</button></div>
+<label class="capture"><input type="checkbox" id="capture" disabled>Open file clicks in Jetril on this page</label>
+<p>Until reload · Alt-click for browser · Requires installed Jetril</p></footer>
+<script src="capture.js"></script>
+<script src="scan.js"></script><script src="popup.js"></script>
+</body></html>

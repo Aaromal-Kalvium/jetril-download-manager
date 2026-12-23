@@ -21,6 +21,9 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct Command {
+    /// Browser transfer for manual review only. Never enqueue these as a URL command.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub browser_links: Option<Vec<String>>,
     /// The URL to download (`/d`).
     pub url: Option<String>,
     /// Save folder (`/p`) and file name (`/f`).
@@ -139,7 +142,11 @@ pub struct BrowserCookie {
 impl Command {
     /// Asks for an answer (a JSON line) rather than "ok".
     pub fn wants_reply(&self) -> bool {
-        self.query.is_some() || self.api.is_some() || self.action.is_some() || self.pair
+        self.browser_links.is_some()
+            || self.query.is_some()
+            || self.api.is_some()
+            || self.action.is_some()
+            || self.pair
     }
 }
 
@@ -353,7 +360,7 @@ pub fn send(cmd: &Command) -> Result<(), SendError> {
 }
 
 /// One request line out, one answer line back.
-fn exchange(cmd: &Command) -> Result<String, SendError> {
+pub fn exchange(cmd: &Command) -> Result<String, SendError> {
     let not_running = |e: String| SendError::NotRunning(e);
     let refused = |e: std::io::Error| SendError::Refused(e.to_string());
     let path = endpoint_path().ok_or_else(|| not_running("no data dir".into()))?;

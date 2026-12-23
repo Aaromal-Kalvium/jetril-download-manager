@@ -1,8 +1,8 @@
-rquickjs-core 0.14.0
+rquickjs-core 0.15.0
 https://github.com/DelSkayn/rquickjs.git
 Declared: MIT
 
-https://raw.githubusercontent.com/DelSkayn/rquickjs/d7ef5eeae702fea24c03643064de454f1c1dd4b0/LICENSE
+https://raw.githubusercontent.com/DelSkayn/rquickjs/65683b3eb73a1818287357ddf2c3fddd23d281d4/LICENSE
 MIT License
 
 Copyright (c) 2020 Mees Delzenne

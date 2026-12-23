@@ -62,7 +62,7 @@ bytemuck	1.25.2	Zlib OR Apache-2.0 OR MIT	registry+https://github.com/rust-lang/
 bytemuck_derive	1.12.1	Zlib OR Apache-2.0 OR MIT	registry+https://github.com/rust-lang/crates.io-index
 byteorder	1.5.0	Unlicense OR MIT	registry+https://github.com/rust-lang/crates.io-index
 byteorder-lite	0.1.0	Unlicense OR MIT	registry+https://github.com/rust-lang/crates.io-index
-bytes	1.12.1	MIT	registry+https://github.com/rust-lang/crates.io-index
+bytes	1.12.2	MIT	registry+https://github.com/rust-lang/crates.io-index
 cab	0.6.0	MIT	registry+https://github.com/rust-lang/crates.io-index
 cachemap2	0.3.0	MIT	registry+https://github.com/rust-lang/crates.io-index
 cc	1.10.0	MIT OR Apache-2.0	registry+https://github.com/rust-lang/crates.io-index
@@ -133,7 +133,7 @@ displaydoc	0.2.7	MIT OR Apache-2.0	registry+https://github.com/rust-lang/crates.
 document-features	0.2.12	MIT OR Apache-2.0	registry+https://github.com/rust-lang/crates.io-index
 dontfrag	1.0.1	MIT OR Apache-2.0	registry+https://github.com/rust-lang/crates.io-index
 dpi	0.1.2	Apache-2.0 AND MIT	registry+https://github.com/rust-lang/crates.io-index
-drag	2.1.1	Apache-2.0 OR MIT	registry+https://github.com/rust-lang/crates.io-index
+drag	2.1.1	Apache-2.0 OR MIT	vendor/drag-windows (crates.io 2.1.1)
 dunce	1.0.5	CC0-1.0 OR MIT-0 OR Apache-2.0	registry+https://github.com/rust-lang/crates.io-index
 dyn-clone	1.0.20	MIT OR Apache-2.0	registry+https://github.com/rust-lang/crates.io-index
 ecolor	0.37.0	MIT OR Apache-2.0	git+https://github.com/anefzaoui/egui.git?rev=d110a3ccf2f1710f3e67db3f910b18003732c1df#d110a3ccf2f1710f3e67db3f910b18003732c1df
@@ -376,7 +376,7 @@ phf_shared	0.11.3	MIT	registry+https://github.com/rust-lang/crates.io-index
 pico-args	0.5.0	MIT	registry+https://github.com/rust-lang/crates.io-index
 pin-project	1.1.13	Apache-2.0 OR MIT	registry+https://github.com/rust-lang/crates.io-index
 pin-project-internal	1.1.13	Apache-2.0 OR MIT	registry+https://github.com/rust-lang/crates.io-index
-pin-project-lite	0.2.17	Apache-2.0 OR MIT	registry+https://github.com/rust-lang/crates.io-index
+pin-project-lite	0.2.19	Apache-2.0 OR MIT	registry+https://github.com/rust-lang/crates.io-index
 plain	0.2.3	MIT/Apache-2.0	registry+https://github.com/rust-lang/crates.io-index
 png	0.17.16	MIT OR Apache-2.0	registry+https://github.com/rust-lang/crates.io-index
 png	0.18.1	MIT OR Apache-2.0	registry+https://github.com/rust-lang/crates.io-index
@@ -448,9 +448,9 @@ rlimit	0.11.0	MIT	registry+https://github.com/rust-lang/crates.io-index
 rmcp	3.9.0	Apache-2.0	registry+https://github.com/rust-lang/crates.io-index
 rmcp-macros	3.13.0	Apache-2.0	registry+https://github.com/rust-lang/crates.io-index
 roxmltree	0.20.0	MIT OR Apache-2.0	registry+https://github.com/rust-lang/crates.io-index
-rquickjs	0.14.0	MIT	registry+https://github.com/rust-lang/crates.io-index
-rquickjs-core	0.14.0	MIT	registry+https://github.com/rust-lang/crates.io-index
-rquickjs-sys	0.14.0	MIT	registry+https://github.com/rust-lang/crates.io-index
+rquickjs	0.15.0	MIT	registry+https://github.com/rust-lang/crates.io-index
+rquickjs-core	0.15.0	MIT	registry+https://github.com/rust-lang/crates.io-index
+rquickjs-sys	0.15.0	MIT	registry+https://github.com/rust-lang/crates.io-index
 rustc-demangle	0.1.28	MIT/Apache-2.0	registry+https://github.com/rust-lang/crates.io-index
 rustc-hash	1.1.0	Apache-2.0/MIT	registry+https://github.com/rust-lang/crates.io-index
 rustc-hash	2.1.3	Apache-2.0 OR MIT	registry+https://github.com/rust-lang/crates.io-index
@@ -477,9 +477,9 @@ scroll	0.13.0	MIT	registry+https://github.com/rust-lang/crates.io-index
 scroll_derive	0.12.1	MIT	registry+https://github.com/rust-lang/crates.io-index
 scroll_derive	0.13.2	MIT	registry+https://github.com/rust-lang/crates.io-index
 self_cell	1.3.0	Apache-2.0 OR GPL-2.0-only	registry+https://github.com/rust-lang/crates.io-index
-serde	1.0.229	MIT OR Apache-2.0	registry+https://github.com/rust-lang/crates.io-index
-serde_core	1.0.229	MIT OR Apache-2.0	registry+https://github.com/rust-lang/crates.io-index
-serde_derive	1.0.229	MIT OR Apache-2.0	registry+https://github.com/rust-lang/crates.io-index
+serde	1.0.230	MIT OR Apache-2.0	registry+https://github.com/rust-lang/crates.io-index
+serde_core	1.0.230	MIT OR Apache-2.0	registry+https://github.com/rust-lang/crates.io-index
+serde_derive	1.0.230	MIT OR Apache-2.0	registry+https://github.com/rust-lang/crates.io-index
 serde_derive_internals	0.30.0	MIT OR Apache-2.0	registry+https://github.com/rust-lang/crates.io-index
 serde_html_form	0.2.8	MIT	registry+https://github.com/rust-lang/crates.io-index
 serde_json	1.0.157	MIT OR Apache-2.0	registry+https://github.com/rust-lang/crates.io-index

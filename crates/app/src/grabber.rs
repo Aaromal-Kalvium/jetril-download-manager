@@ -1179,10 +1179,10 @@ impl Grabber {
         for link in &mut self.links {
             if !self.check_enabled {
                 link.browser_return = None;
-            } else if let Some(focused) = focused {
-                if link.resume_check(focused) {
-                    ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
-                }
+            } else if let Some(focused) = focused
+                && link.resume_check(focused)
+            {
+                ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
             }
         }
         let p = ui.painter().clone();
@@ -1337,15 +1337,13 @@ impl Grabber {
                 }
                 ui.separator();
                 ui.label("Folder changes apply to whole packages with selected files.");
-                if ui.button("Choose folder for selected packages…").clicked() {
-                    if let Some(path) = rfd::FileDialog::new().pick_folder() {
+                if ui.button("Choose folder for selected packages…").clicked() && let Some(path) = rfd::FileDialog::new().pick_folder() {
                         for l in self.links.iter().filter(|l| l.on) {
                             self.rule_folder = path.display().to_string();
                             let p = &mut self.packages[l.pkg];
                             p.folder = path.display().to_string();
                             p.folder_set = true;
                         }
-                    }
                 }
             });
         self.rule_open = open;
@@ -2295,6 +2293,61 @@ pub fn state_of(e: &mdm_engine::Error) -> LinkState {
     }
 }
 
+#[cfg(all(test, windows))]
+impl Grabber {
+    pub(crate) fn crash_batch(&mut self, dir: &std::path::Path, phase: &str) -> Vec<Picked> {
+        self.check_enabled = false; // Queue only. No network access.
+        if phase == "unsaved" {
+            let found = (0..500)
+                .map(|n| Imported {
+                    url: format!("https://example.invalid/file{n:03}.bin"),
+                    referer: Some(format!("https://example.invalid/group{}", n / 250)),
+                    ..Default::default()
+                })
+                .collect();
+            self.add(found, String::new(), |_| false);
+            assert_eq!(self.packages.len(), 2);
+            for (k, p) in self.packages.iter_mut().enumerate() {
+                p.folder = dir.join(k.to_string()).display().to_string();
+                p.folder_set = true;
+            }
+            for (n, link) in self.links.iter_mut().enumerate() {
+                link.on = n % 5 != 0;
+            }
+            self.checkpoint().unwrap();
+        } else {
+            let path = Self::latest_in(&Self::recovery_dir().unwrap()).unwrap();
+            self.load_review(&path).unwrap();
+        }
+        let restored = phase == "restore" || phase == "verify";
+        let mut seen = std::collections::HashSet::new();
+        for l in &self.links {
+            let n: usize = l.name[4..7].parse().unwrap();
+            assert!(seen.insert(n) && n < 500);
+            assert_eq!(
+                PathBuf::from(&self.packages[l.pkg].folder),
+                dir.join((n / 250).to_string())
+            );
+            let already_added = restored && n < 250 && !n.is_multiple_of(5);
+            assert_eq!(l.on, !n.is_multiple_of(5) && !already_added);
+            assert_eq!(
+                l.known, already_added,
+                "queued link must stay excluded from batch filters"
+            );
+        }
+        assert_eq!(self.links.len(), if phase == "verify" { 300 } else { 500 });
+        let picks = self.picked();
+        if phase == "verify" {
+            self.tick_package(0);
+            assert_eq!(self.links.iter().filter(|l| l.on).count(), 50);
+            self.apply_filter();
+            assert_eq!(self.links.iter().filter(|l| l.on).count(), 100);
+            assert!(self.links.iter().all(|l| !l.known || !l.on));
+        }
+        picks
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -3040,60 +3093,5 @@ mod tests {
             g.checking(i, Arc::default());
         }
         assert!(g.to_check().is_empty());
-    }
-}
-
-#[cfg(all(test, windows))]
-impl Grabber {
-    pub(crate) fn crash_batch(&mut self, dir: &std::path::Path, phase: &str) -> Vec<Picked> {
-        self.check_enabled = false; // Queue only. No network access.
-        if phase == "unsaved" {
-            let found = (0..500)
-                .map(|n| Imported {
-                    url: format!("https://example.invalid/file{n:03}.bin"),
-                    referer: Some(format!("https://example.invalid/group{}", n / 250)),
-                    ..Default::default()
-                })
-                .collect();
-            self.add(found, String::new(), |_| false);
-            assert_eq!(self.packages.len(), 2);
-            for (k, p) in self.packages.iter_mut().enumerate() {
-                p.folder = dir.join(k.to_string()).display().to_string();
-                p.folder_set = true;
-            }
-            for (n, link) in self.links.iter_mut().enumerate() {
-                link.on = n % 5 != 0;
-            }
-            self.checkpoint().unwrap();
-        } else {
-            let path = Self::latest_in(&Self::recovery_dir().unwrap()).unwrap();
-            self.load_review(&path).unwrap();
-        }
-        let restored = phase == "restore" || phase == "verify";
-        let mut seen = std::collections::HashSet::new();
-        for l in &self.links {
-            let n: usize = l.name[4..7].parse().unwrap();
-            assert!(seen.insert(n) && n < 500);
-            assert_eq!(
-                PathBuf::from(&self.packages[l.pkg].folder),
-                dir.join((n / 250).to_string())
-            );
-            let already_added = restored && n < 250 && n % 5 != 0;
-            assert_eq!(l.on, n % 5 != 0 && !already_added);
-            assert_eq!(
-                l.known, already_added,
-                "queued link must stay excluded from batch filters"
-            );
-        }
-        assert_eq!(self.links.len(), if phase == "verify" { 300 } else { 500 });
-        let picks = self.picked();
-        if phase == "verify" {
-            self.tick_package(0);
-            assert_eq!(self.links.iter().filter(|l| l.on).count(), 50);
-            self.apply_filter();
-            assert_eq!(self.links.iter().filter(|l| l.on).count(), 100);
-            assert!(self.links.iter().all(|l| !l.known || !l.on));
-        }
-        picks
     }
 }

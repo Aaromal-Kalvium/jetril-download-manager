@@ -3399,10 +3399,12 @@ async fn worker(ctx: Arc<Ctx>, id: WorkerId, mut first: Option<Body>) -> Result<
                     &ctx,
                     id,
                     body,
-                    a.from,
-                    to,
-                    overlap,
-                    whole,
+                    ResponseRange {
+                        from: a.from,
+                        to,
+                        verify: overlap,
+                        whole,
+                    },
                     lane,
                     grant.as_mut(),
                 )
@@ -3758,6 +3760,13 @@ async fn tail_bytes(body: &mut Body, len: usize) -> Result<Bytes, Error> {
     Ok(Bytes::from(data))
 }
 
+struct ResponseRange {
+    from: u64,
+    to: u64,
+    verify: u64,
+    whole: bool,
+}
+
 /// Stream a response into the file at `from`. `Some(end)` when the segment is complete,
 /// `None` when the segment was taken over by another connection.
 ///
@@ -3767,10 +3776,12 @@ async fn receive(
     ctx: &Ctx,
     id: WorkerId,
     mut body: Body,
-    from: u64,
-    to: u64,
-    mut verify: u64,
-    whole: bool,
+    ResponseRange {
+        from,
+        to,
+        mut verify,
+        whole,
+    }: ResponseRange,
     lane: usize,
     mut grant: Option<&mut PayloadGrant>,
 ) -> Result<Option<u64>, Error> {

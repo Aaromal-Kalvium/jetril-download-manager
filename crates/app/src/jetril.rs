@@ -119,8 +119,10 @@ fn chunk_offsets() {
 
 #[test]
 fn browser_review_only() {
-    let mut d = Dashboard::default();
-    d.links = "https://example.org/draft".into();
+    let mut d = Dashboard {
+        links: "https://example.org/draft".into(),
+        ..Default::default()
+    };
     let good = "https://example.org/test.zip?token=abc!";
     for bad in [
         "file:///test",
@@ -140,8 +142,10 @@ fn browser_review_only() {
 
 #[test]
 fn dashboard_bulk_actions() {
-    let mut d = Dashboard::default();
-    d.links = "https://example.org/old".into();
+    let mut d = Dashboard {
+        links: "https://example.org/old".into(),
+        ..Default::default()
+    };
     d.paste_links("https://example.org/a\r\nhttps://example.org/b");
     assert!(d.adding);
     assert_eq!(batch_lines(&d.links).0.len(), 3);
@@ -2267,11 +2271,8 @@ impl App {
                     let live = items
                         .iter()
                         .any(|i| Some(i.id) == focus && i.live.is_some());
-                    let direct = self.settings.net_adapter.trim().is_empty() && match self.settings.proxy() {
-                        mdm_engine::Proxy::None => true,
-                        mdm_engine::Proxy::System => true,
-                        _ => false,
-                    };
+                    let direct = self.settings.net_adapter.trim().is_empty()
+                        && matches!(self.settings.proxy(), mdm_engine::Proxy::None | mdm_engine::Proxy::System);
                     for (idx, a) in self.dashboard.available.iter().enumerate() {
                         let selected_lane =
                             selected.and_then(|(names, _)| names.iter().position(|n| n == &a.name));
@@ -2557,10 +2558,10 @@ impl App {
                 self.dashboard.adding = false;
             }
         }
-        if let Some(mut editor) = self.dashboard.package_editor.take() {
-            if editor.show(self, &ctx, area) {
-                self.dashboard.package_editor = Some(editor);
-            }
+        if let Some(mut editor) = self.dashboard.package_editor.take()
+            && editor.show(self, &ctx, area)
+        {
+            self.dashboard.package_editor = Some(editor);
         }
         if let Some((ids, resume)) = transfer {
             self.control_files(&ids, resume);

@@ -58,6 +58,15 @@ impl DebridAccount {
     }
 }
 
+// Preserve the on-disk tuple used by previous previews.
+type SavedCaps = (
+    std::collections::BTreeMap<String, u64>,
+    bool,
+    bool,
+    bool,
+    bool,
+);
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -71,13 +80,7 @@ pub struct Settings {
     pub adapter_period: std::collections::BTreeMap<String, u8>,
     pub saved_periods: Option<(std::collections::BTreeMap<String, u8>, bool, bool)>,
     pub unlimited_action: u64,
-    pub saved_caps: Option<(
-        std::collections::BTreeMap<String, u64>,
-        bool,
-        bool,
-        bool,
-        bool,
-    )>,
+    pub saved_caps: Option<SavedCaps>,
     pub daily_budget: bool,
     pub monthly_budget: bool,
     pub auto_rebind: bool,

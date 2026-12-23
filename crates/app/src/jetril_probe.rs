@@ -163,7 +163,7 @@ mod tests {
         let mut c = Cooler::default();
         let t = Instant::now();
         for i in 0..=180 {
-            c.observe(2, t + Duration::from_secs(i), i * 3 << 20);
+            c.observe(2, t + Duration::from_secs(i), (i * 3) << 20);
             if i < 180 {
                 assert_eq!(c.limiter.get(), None);
             }

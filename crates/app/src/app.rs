@@ -9752,7 +9752,7 @@ fn batch_crash_restart() {
         let mut urls = std::collections::HashSet::new();
         for item in &app.items {
             let n: usize = item.url.path()[5..8].parse().unwrap();
-            assert!(n < 500 && n % 5 != 0);
+            assert!(n < 500 && !n.is_multiple_of(5));
             assert!(urls.insert(n) && ids.insert(item.id));
             assert_eq!(
                 item.dest,

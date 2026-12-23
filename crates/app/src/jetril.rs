@@ -1,6 +1,8 @@
 use super::*;
 #[path = "jetril_packages.rs"]
 mod packages;
+#[path = "jetril_probe.rs"]
+mod probe;
 #[test]
 fn shared_adapter_budget() {
     let mut d = Dashboard::default();
@@ -451,6 +453,7 @@ pub(super) struct Dashboard {
     retired: std::collections::HashMap<String, u64>,
     pub(super) rebinding: std::collections::BTreeSet<u64>,
     pub(super) bindings: std::collections::HashMap<u64, Vec<mdm_engine::Route>>,
+    checks: std::collections::HashMap<String, probe::Check>,
     route_check: Option<std::time::Instant>,
     notice: String,
     pub(super) requested: std::collections::BTreeSet<u64>,
@@ -570,6 +573,103 @@ fn font(face: &str, size: f32) -> egui::FontId {
 fn heading(s: &str) -> RichText {
     RichText::new(s).font(font("Heading", 18.0)).color(ink())
 }
+#[derive(Debug, PartialEq)]
+enum BondStatus {
+    Off,
+    Excluded,
+    Exhausted,
+    NeedsPrimary,
+    Ready,
+    Secondary,
+    Untracked,
+    Outside,
+    Waiting,
+    Receiving(f64),
+}
+
+impl BondStatus {
+    fn label(&self) -> String {
+        match self {
+            Self::Off => "Automatic bonding off",
+            Self::Excluded => "Turned off in Manage connections",
+            Self::Exhausted => "Data allowance used up",
+            Self::NeedsPrimary => "Needs an unlimited connection",
+            Self::Ready => "Eligible for bonding",
+            Self::Secondary => "Eligible as a secondary connection",
+            Self::Untracked => "No adapter data for this file",
+            Self::Outside => "Not assigned to this file",
+            Self::Waiting => "Assigned to this file · idle",
+            Self::Receiving(rate) if *rate < 10485.76 => {
+                return format!("{:.1} KiB/s for this file", rate / 1024.);
+            }
+            Self::Receiving(rate) => return format!("{:.2} MiB/s for this file", rate / 1048576.),
+        }
+        .into()
+    }
+}
+
+fn file_status(live: bool, tracked: bool, rate: Option<f64>) -> Option<BondStatus> {
+    use BondStatus::*;
+    if !live {
+        return None;
+    }
+    Some(match rate {
+        Some(speed) if speed > 0. => Receiving(speed),
+        Some(_) => Waiting,
+        None if tracked => Outside,
+        None => Untracked,
+    })
+}
+
+fn bond_status(
+    enabled: bool,
+    excluded: bool,
+    exhausted: bool,
+    capped: bool,
+    primary: bool,
+    transfer: Option<BondStatus>,
+) -> BondStatus {
+    use BondStatus::*;
+    match transfer {
+        Some(Receiving(rate)) => Receiving(rate),
+        _ if !enabled => Off,
+        _ if excluded => Excluded,
+        _ if exhausted => Exhausted,
+        _ if !primary => NeedsPrimary,
+        Some(status) => status,
+        None if capped => Secondary,
+        None => Ready,
+    }
+}
+
+#[test]
+fn adapter_status_reasons() {
+    use BondStatus::*;
+    let active = |sample: Option<Option<f64>>| {
+        bond_status(
+            true,
+            false,
+            false,
+            false,
+            true,
+            file_status(true, sample.is_some(), sample.flatten()),
+        )
+    };
+    assert_eq!(active(None), Untracked);
+    assert_eq!(active(Some(None)), Outside);
+    assert_eq!(active(Some(Some(0.))), Waiting);
+    assert_eq!(active(Some(Some(1024.))).label(), "1.0 KiB/s for this file");
+    assert_eq!(bond_status(false, false, false, false, true, None), Off);
+    assert_eq!(bond_status(true, true, false, false, false, None), Excluded);
+    assert_eq!(bond_status(true, false, true, true, false, None), Exhausted);
+    assert_eq!(
+        bond_status(true, false, false, true, false, None),
+        NeedsPrimary
+    );
+    assert_eq!(bond_status(true, false, false, true, true, None), Secondary);
+    assert_eq!(bond_status(true, false, false, false, true, None), Ready);
+}
+
 fn lane_color(i: usize) -> Color32 {
     [
         tone(0x779fff, 0x235bdd),
@@ -1201,6 +1301,10 @@ impl App {
             self.dashboard.available = crate::netwatch::internet_adapters();
             self.dashboard.route_check = Some(std::time::Instant::now());
             self.dashboard.checked = self.dashboard.route_check;
+            let available = &self.dashboard.available;
+            self.dashboard
+                .checks
+                .retain(|name, check| check.current(&mdm_engine::net::route_for(name, available)));
         }
         let desired: std::collections::BTreeSet<_> = self
             .dashboard
@@ -1304,6 +1408,16 @@ impl App {
             };
             if resume {
                 self.stop(id);
+                // A replacement route can have the same name and lane count.
+                // Do not carry the old connection's speed into the new session.
+                if self
+                    .dashboard
+                    .sample
+                    .as_ref()
+                    .is_some_and(|sample| sample.0 == id)
+                {
+                    self.dashboard.sample = None;
+                }
                 self.dashboard.rebinding.insert(id);
             } else {
                 self.stop_by_hand(id);
@@ -1391,6 +1505,7 @@ impl App {
             "Completed",
             "Torrents",
         ];
+        let mut has_unlimited = false;
         let links = self
             .dashboard
             .available
@@ -1398,12 +1513,22 @@ impl App {
             .filter(|a| {
                 !self.settings.bonding_exclusions.contains(&a.name) && !self.budget_hit(&a.name)
             })
+            .inspect(|a| {
+                has_unlimited |= self
+                    .settings
+                    .adapter_budget_mib
+                    .get(&a.name)
+                    .copied()
+                    .unwrap_or(0)
+                    == 0
+            })
             .count();
         let mode = if !self.settings.combine_networks {
             "System routing".to_string()
         } else {
             match links {
                 0 => "No eligible connections".into(),
+                _ if !has_unlimited => "Needs an unlimited connection".into(),
                 1 => "1 connection".into(),
                 _ => format!("{links} connections"),
             }
@@ -2094,6 +2219,11 @@ impl App {
                     let live = items
                         .iter()
                         .any(|i| Some(i.id) == focus && i.live.is_some());
+                    let direct = self.settings.net_adapter.trim().is_empty() && match self.settings.proxy() {
+                        mdm_engine::Proxy::None => true,
+                        mdm_engine::Proxy::System => true,
+                        _ => false,
+                    };
                     for (idx, a) in self.dashboard.available.iter().enumerate() {
                         let selected_lane =
                             selected.and_then(|(names, _)| names.iter().position(|n| n == &a.name));
@@ -2107,20 +2237,30 @@ impl App {
                             })
                             .copied()
                             .unwrap_or_default();
-                        let state = if self.settings.bonding_exclusions.contains(&a.name) {
-                            "Excluded".to_owned()
-                        } else if self.budget_hit(&a.name) {
-                            "Limit reached".to_owned()
-                        } else if live && selected_lane.is_some() {
-                            format!("{:.2} MiB/s", speed / 1048576.)
-                        } else {
-                            "Available".to_owned()
-                        };
+                        let state = bond_status(
+                            self.settings.combine_networks,
+                            self.settings.bonding_exclusions.contains(&a.name),
+                            self.budget_hit(&a.name),
+                            self.settings
+                                .adapter_budget_mib
+                                .get(&a.name)
+                                .copied()
+                                .unwrap_or(0)
+                                > 0,
+                            has_unlimited,
+                            file_status(live, selected.is_some(), selected_lane.map(|_| speed)),
+                        );
                         ui.add_space(2.);
                         ui.horizontal_wrapped(|ui| {
                             let (r, _) =
                                 ui.allocate_exact_size(egui::vec2(18., 19.), egui::Sense::hover());
-                            let c = if state == "Excluded" || state == "Limit reached" {
+                            let c = if matches!(
+                                state,
+                                BondStatus::Off
+                                    | BondStatus::Excluded
+                                    | BondStatus::Exhausted
+                                    | BondStatus::NeedsPrimary
+                            ) {
                                 muted()
                             } else {
                                 lane_color(selected_lane.unwrap_or(idx))
@@ -2149,7 +2289,29 @@ impl App {
                                 glyph(ui.painter(), r.center(), 5, c);
                             }
                             ui.label(RichText::new(&a.name).strong());
-                            minor(ui, state);
+                            minor(ui, state.label());
+                        });
+                        let allowed = direct && self.settings.combine_networks
+                            && !self.settings.bonding_exclusions.contains(&a.name)
+                            && !self.budget_hit(&a.name);
+                        if !allowed {
+                            self.dashboard.checks.remove(&a.name);
+                            continue;
+                        }
+                        let route = mdm_engine::net::route_for(&a.name, &self.dashboard.available);
+                        let result = self.dashboard.checks.get_mut(&a.name)
+                            .filter(|check| check.current(&route)).map(probe::Check::status);
+                        ui.horizontal_wrapped(|ui| {
+                            if let Some((label, busy)) = result {
+                                minor(ui, label);
+                                ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+                                if busy { return; }
+                            }
+                            if ui.small_button(if result.is_some() {"Check again"} else {"Check connection"})
+                                .on_hover_text("Send one HTTPS request to www.gstatic.com through this adapter. Google sees its public IP. Results expire after one minute.")
+                                .clicked() {
+                                self.dashboard.checks.insert(a.name.clone(),probe::Check::start(&self.rt,ui.ctx().clone(),route,self.settings.dns()));
+                            }
                         });
                     }
                     if self.dashboard.available.is_empty() {
@@ -2913,7 +3075,7 @@ impl super::App {
 #[cfg(test)]
 impl super::App {
     pub(super) fn exercise_reconnect(&mut self, ctx: &egui::Context) {
-        for cycle in 0..2 {
+        for cycle in 0..3 {
             self.poll(ctx);
             assert_eq!(self.items[0].resumable, Some(true));
             self.settings.combine_networks = true;
@@ -2954,7 +3116,11 @@ impl super::App {
                 self.dashboard.bindings.insert(1, vec![old]);
                 self.reconcile_routes(["Wi-Fi".to_string()].into(), true);
                 assert!(!self.dashboard.rebinding.contains(&1));
-                self.dashboard.available[0].v4[0] = [192, 0, 2, 2].into();
+                if cycle == 1 {
+                    self.dashboard.available[0].v4[0] = [192, 0, 2, 2].into();
+                } else {
+                    self.dashboard.available[0].index += 1;
+                }
                 self.reconcile_routes(["Wi-Fi".to_string()].into(), true);
                 assert!(self.dashboard.rebinding.contains(&1));
             }

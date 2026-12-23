@@ -232,6 +232,20 @@ fn repository_file_pages() {
 }
 
 #[test]
+fn extra_file_controls_respect_origin() {
+    let base = Url::parse("https://example.org/files/").unwrap();
+    let html = r#"<div role="button" data-download-href="get?id=1&amp;v=2"></div>
+        <area href="book.mobi"><button data-url="deck.pptx"></button>
+        <button data-url="https://elsewhere.test/deck.pptx"></button>
+        <div data-url="ignore.docx"></div><button data-url="javascript:alert(1)"></button>"#;
+    let got = page_files(&base, html);
+    assert_eq!(got.len(), 3, "{got:?}");
+    for path in ["get?id=1&v=2", "book.mobi", "deck.pptx"] {
+        assert!(got.contains(&format!("https://example.org/files/{path}")));
+    }
+}
+
+#[test]
 fn rendered_links() {
     assert_eq!(
         page_files(
@@ -289,6 +303,11 @@ pub fn page_files(base: &Url, page: &str) -> Vec<String> {
         .and_then(|v| base.join(crate::html::decode(&v).trim()).ok());
     let relative_to = resolved_base.as_ref().unwrap_or(base);
     let links = crate::html::tags(page, "a")
+        .chain(crate::html::tags(page, "area"))
+        .chain(crate::html::tags(page, "div").filter(|(_, tag)| {
+            crate::html::attribute(tag, "role")
+                .is_some_and(|role| role.eq_ignore_ascii_case("button"))
+        }))
         .chain(crate::html::tags(page, "button"))
         .map(|(_, tag)| (false, tag));
     let media = ["audio", "video", "source"]
@@ -297,7 +316,8 @@ pub fn page_files(base: &Url, page: &str) -> Vec<String> {
         .map(|(_, tag)| (true, tag));
     for (embedded, tag) in links.chain(media) {
         let explicit = crate::html::attribute(tag, "data-download-url")
-            .or_else(|| crate::html::attribute(tag, "data-file-url"));
+            .or_else(|| crate::html::attribute(tag, "data-file-url"))
+            .or_else(|| crate::html::attribute(tag, "data-download-href"));
         let download = explicit.is_some();
         let Some(href) = explicit
             .or_else(|| {
@@ -308,6 +328,7 @@ pub fn page_files(base: &Url, page: &str) -> Vec<String> {
                 }
             })
             .or_else(|| crate::html::attribute(tag, "data-href"))
+            .or_else(|| crate::html::attribute(tag, "data-url"))
             .or_else(|| crate::html::attribute(tag, "href"))
         else {
             continue;
@@ -361,6 +382,16 @@ pub fn page_files(base: &Url, page: &str) -> Vec<String> {
                     | "aac"
                     | "pdf"
                     | "epub"
+                    | "odt"
+                    | "ods"
+                    | "mobi"
+                    | "azw3"
+                    | "woff2"
+                    | "ttf"
+                    | "otf"
+                    | "stl"
+                    | "glb"
+                    | "gltf"
                     | "csv"
                     | "mp4"
                     | "mp3"

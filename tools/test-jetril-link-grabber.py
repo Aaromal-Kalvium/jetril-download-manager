@@ -106,6 +106,41 @@ with sync_playwright() as p, tempfile.TemporaryDirectory() as temp:
         popup.click('#copy')
         assert popup.evaluate('window.copied') == 'https://fixture.test/fresh.zip?sign=x%2By'
         print('PASS dynamic buttons, open shadow roots, media sources and signed query preservation')
+        ctx.route("https://other.test/**", lambda r:r.fulfill(content_type="text/html",body='<a download href="/hidden.zip">Hidden</a>'))
+        page.evaluate("""async () => {
+            const frame = document.body.appendChild(document.createElement('iframe'));
+            const foreign = document.body.appendChild(document.createElement('iframe'));
+            foreign.src = 'https://other.test/check';
+            await new Promise(resolve => { foreign.onload = resolve; });
+            frame.src = '/folder/check';
+            await new Promise(resolve => { frame.onload = resolve; });
+            frame.contentDocument.body.innerHTML = '<button data-download-href="item.zip?key=a%2Bb">File</button>' +
+                '<div role="button" data-url="./second.7z">Part</div>' +
+                '<a download href="report.ods">Report</a><button data-url="javascript:void(0)">Bad</button>';
+        }""")
+        popup.click('#refresh')
+        expect(popup.locator('#count')).to_have_text('509 of 509 links')
+        popup.select_option('#kind','new')
+        expect(popup.locator('#count')).to_have_text('3 of 509 links')
+        expect(popup.locator('#send')).to_be_disabled()
+        popup.select_option('#kind','')
+        popup.click('#buttons')
+        expect(popup.locator('#count')).to_have_text('5 of 509 links')
+        popup.click('#copy')
+        assert popup.evaluate('window.copied') == 'https://fixture.test/fresh.zip?sign=x%2By'
+        popup.fill('#search','/folder/')
+        popup.check('#all')
+        popup.click('#copy')
+        assert popup.evaluate('window.copied').splitlines() == [
+            'https://fixture.test/folder/item.zip?key=a%2Bb',
+            'https://fixture.test/folder/second.7z',
+            'https://fixture.test/folder/report.ods']
+        page.evaluate("document.querySelector('iframe').remove()")
+        popup.click('#refresh')
+        expect(popup.locator('#count')).to_have_text('2 of 506 links')
+        popup.click('#copy')
+        assert popup.evaluate('window.copied') == 'https://fixture.test/fresh.zip?sign=x%2By'
+        print('PASS frame base, file buttons, safe rescan and vanished selection removal')
         # Test the real listener and service worker with a simulated native host.
         page.evaluate("""() => {
             window.normal=0;

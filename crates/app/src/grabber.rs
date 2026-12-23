@@ -317,6 +317,22 @@ impl Grabber {
         format!("Matched {count} of {total}. Review and select verified files.")
     }
 
+    fn retry_site(&mut self, index: usize) -> usize {
+        if !self.check_enabled || !safe_web(&self.links[index].url) {
+            return 0;
+        }
+        let origin = self.links[index].url.origin();
+        let mut count = 0;
+        for l in &mut self.links {
+            if !l.known && blocked(l) && safe_web(&l.url) && l.url.origin() == origin {
+                l.browser_return = None;
+                l.state = LinkState::Unchecked;
+                count += 1;
+            }
+        }
+        count
+    }
+
     fn recheck_unresolved(&mut self) {
         for l in self
             .links
@@ -1540,13 +1556,20 @@ impl Grabber {
             .selected
             .and_then(|k| self.visible_rows().get(k).copied());
         let target = match selected {
-            Some(Row::Link(i)) if blocked(&self.links[i]) => Some(i),
-            _ => self.links.iter().position(blocked),
+            Some(Row::Link(i)) if blocked(&self.links[i]) && !self.links[i].known => Some(i),
+            _ => self.links.iter().position(|l| blocked(l) && !l.known),
         };
         let at =
             |x: f32, y: f32, w: f32| Rect::from_min_size(o + vec2(x, BUTTONS_Y + y), vec2(w, 22.0));
         if let Some(i) = target {
-            if ui.put(at(357.0,23.0,185.0),egui::Button::new("Paste matching links"))
+            if self.check_enabled && ui.put(at(531.0, 23.0, 91.0), egui::Button::new("Retry site"))
+                .on_hover_text("Recheck only blocked links on this exact site. Ready, queued and rate-limited files stay unchanged.")
+                .clicked() {
+                let count = self.retry_site(i);
+                self.recovery_error = format!("Rechecking {count} blocked links. Review results before downloading.");
+                ui.ctx().request_repaint();
+            }
+            if ui.put(at(357.0,23.0,167.0),egui::Button::new("Paste matching links"))
                 .on_hover_text("Replace blocked files by unique filename. Copy one direct URL per line. Review matches before selecting them.")
                 .clicked() {
                 self.recovery_error = self.paste_matches(&crate::clipboard_text().unwrap_or_default());
@@ -1587,10 +1610,14 @@ impl Grabber {
                 let replacement = if paste {
                     crate::clipboard_text().and_then(|s| {
                         let s = s.trim();
-                        if s.chars().any(char::is_whitespace) {
+                        if s.len() > 16384 || s.chars().any(|c| c.is_whitespace() || c.is_control())
+                        {
                             return None;
                         }
-                        Url::parse(s).ok().filter(safe_web)
+                        Url::parse(s)
+                            .ok()
+                            .filter(safe_web)
+                            .filter(|url| l.url.scheme() != "https" || url.scheme() == "https")
                     })
                 } else {
                     Some(l.url.clone())
@@ -1606,7 +1633,9 @@ impl Grabber {
                     self.recovery_error.clear();
                     ui.ctx().request_repaint();
                 } else {
-                    self.recovery_error = "Copy one HTTP(S) file link.".into();
+                    self.recovery_error =
+                        "Copy one valid file link. HTTPS links require an HTTPS replacement."
+                            .into();
                 }
             }
             let hint = if !self.recovery_error.is_empty() {
@@ -1614,7 +1643,7 @@ impl Grabber {
             } else if l.browser_return.is_some() {
                 "Complete verification and return here. Jetril will recheck this link once."
             } else if self.check_enabled {
-                "Open page to verify. Auto-retry on return. Still blocked? Paste a reusable file URL."
+                "Verify in your browser. For several files, use Copy links then Paste matching links."
             } else {
                 "Enable link checks for automatic retry."
             };
@@ -2355,6 +2384,41 @@ mod tests {
             LinkState::Expired
         );
     }
+    #[test]
+    fn retry_only_blocked_on_exact_site() {
+        let mut g = Grabber::new(PathBuf::new(), vec![], true, false);
+        g.check_enabled = true;
+        g.add(
+            vec![
+                link("https://a.org/a.zip", None),
+                link("https://a.org/b.zip", None),
+                link("https://a.org/c.zip", None),
+                link("https://a.org/d.zip", None),
+                link("https://a.org/e.zip", None),
+                link("https://a.org:8443/f.zip", None),
+                link("https://other.org/g.zip", None),
+                link("http://a.org/h.zip", None),
+            ],
+            String::new(),
+            |_| false,
+        );
+        for l in &mut g.links {
+            l.state = LinkState::Verify;
+        }
+        g.links[0].state = LinkState::NeedsLogin;
+        g.links[1].state = LinkState::Expired;
+        g.links[1].on = false;
+        g.links[2].state = LinkState::Online;
+        g.links[3].state = LinkState::Busy;
+        g.links[4].known = true;
+        assert_eq!(g.retry_site(0), 2);
+        assert!(pending(&g.links[0]) && pending(&g.links[1]) && !g.links[1].on);
+        assert!(matches!(g.links[2].state, LinkState::Online));
+        assert!(matches!(g.links[3].state, LinkState::Busy));
+        assert!(g.links[4..].iter().all(blocked));
+        assert_eq!(g.retry_site(0), 0);
+    }
+
     #[test]
     fn selective_recheck_preserves_choices() {
         let mut g = Grabber::new(PathBuf::new(), vec![], false, false);

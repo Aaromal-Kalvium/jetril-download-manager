@@ -2,12 +2,13 @@ const el = id => document.getElementById(id);
 const types = {
   Archives: "zip rar 7z tar bz2 gz tgz xz zst iso",
   Media: "mp3 mp4 m4a wav ogg flac avi mkv webm mov jpg jpeg png gif webp",
-  Documents: "pdf epub doc docx txt ppt pptx csv xls xlsx",
+  Documents: "pdf epub doc docx txt ppt pptx csv xls xlsx odt ods mobi azw3",
   Installers: "exe msi dmg apk deb rpm msix",
   Torrents: "torrent"
 };
 let items = [], visible = [], selectionOnly = false, message = "", error = "";
 const picked = new Set();
+let buttonsOnly = false, lastDocument;
 let sending = false;
 let sentBatch = "";
 function classify(item) {
@@ -26,17 +27,20 @@ function update() {
   el("send").disabled = sending || !n || batch() === sentBatch;
   el("send").textContent = sending ? "Sendingâ€¦" : "Send to Jetril";
   el("status").textContent = message || (n + " selected in this view");
+  if (!error && !message.startsWith("Scan limit")) message = "";
 }
 function draw() {
   const query = el("search").value.toLowerCase().trim();
   const kind = el("kind").value;
-  visible = items.filter(i => (!selectionOnly || i.selected) && (!kind || i.kind === kind)
+  visible = items.filter(i => (!buttonsOnly || i.button) && (!selectionOnly || i.selected) && (kind === "new" ? i.fresh : !kind || i.kind === kind)
     && (i.name+" "+i.href).toLowerCase().includes(query));
-  el("page").setAttribute("aria-pressed", String(!selectionOnly));
+  el("page").setAttribute("aria-pressed", String(!selectionOnly && !buttonsOnly));
+  el("buttons").setAttribute("aria-pressed",String(buttonsOnly));
   el("highlight").setAttribute("aria-pressed", String(selectionOnly));
   el("count").textContent = visible.length + " of " + items.length + " links";
   el("empty").hidden = !!visible.length;
   el("empty").textContent = error || (!items.length ? "No links found. Open a page containing links and scan again." :
+    buttonsOnly && !items.some(i => i.button) ? "No file buttons found. Finish verification, then scan again." :
     selectionOnly && !items.some(i => i.selected) ? "Highlight links on the page, then reopen Jetril." : "Try another search or file type.");
   const list = el("list");
   const rows = document.createDocumentFragment();
@@ -68,20 +72,30 @@ function draw() {
 }
 async function scan() {
   el("refresh").disabled = true;
+  const previous = new Set(items.map(i => i.href));
+  const checked = new Set(picked);
   items = []; error = "Scanningâ€¦"; message = error;
   el("kind").value = el("search").value = "";
   picked.clear();
   draw();
   try {
     const [tab] = await chrome.tabs.query({active:true,currentWindow:true});
-    const [{result}] = await chrome.scripting.executeScript({target:{tabId:tab.id},func:grabPage});
+    const [{result,documentId}] = await chrome.scripting.executeScript({target:{tabId:tab.id},func:grabPage});
     if (!result) throw new Error();
     items = result.items;
     items.forEach(classify);
-    selectionOnly = items.some(i => i.selected);
-    for (const i of items) if (i.selected) picked.add(i.href);
+    const samePage = !!documentId && documentId === lastDocument;
+    lastDocument = documentId;
+    el("kind").querySelector('[value="new"]').disabled = !samePage;
+    for (const item of items) item.fresh = samePage && !previous.has(item.href);
+    buttonsOnly = samePage && buttonsOnly;
+    selectionOnly = !buttonsOnly && items.some(i => i.selected);
+    for (const i of items) {
+      if (samePage && previous.has(i.href) ? checked.has(i.href) : i.selected) picked.add(i.href);
+    }
     error = "";
-    message = result.skipped ? "Scan limit reached. Some links were skipped." : "";
+    message = result.skipped ? "Scan limit reached. Some links were skipped." :
+      samePage ? items.filter(i => i.fresh).length + " new links since last scan" : "";
   } catch {
     error = "This tab cannot be scanned. Open a regular HTTP or HTTPS page and try again.";
     message = "Page unavailable";
@@ -90,8 +104,9 @@ async function scan() {
     draw();
   }
 }
-el("page").onclick = () => { selectionOnly = false; draw(); };
-el("highlight").onclick = () => { selectionOnly = true; draw(); };
+el("page").onclick = () => { buttonsOnly = selectionOnly = false; draw(); };
+el("buttons").onclick = () => { buttonsOnly = true; selectionOnly = false; draw(); };
+el("highlight").onclick = () => { buttonsOnly = false; selectionOnly = true; draw(); };
 el("refresh").onclick = scan;
 el("search").oninput = el("kind").onchange = draw;
 el("all").onchange = () => {
@@ -136,7 +151,7 @@ el("send").onclick = async () => {
 el("copy").onclick = async () => {
   try {
     await navigator.clipboard.writeText(batch());
-    el("status").textContent = "Copied. Press Ctrl+V on the Jetril dashboard.";
+    el("status").textContent = "Copied. Use Paste matching links for blocked files or Ctrl+V for a new batch.";
   } catch { el("status").textContent = "Clipboard unavailable. Save a text file instead."; }
 };
 el("save").onclick = () => {

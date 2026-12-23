@@ -48,7 +48,7 @@ fn chunk_map(ui: &mut egui::Ui, item: &model::Item, routes: Option<&Counts>) {
     };
     if s.size.is_none() || s.segments.is_empty() {
         if item.live.is_some() {
-            ui.small("Chunk map · no byte ranges reported yet");
+            ui.small("Chunk map Â· no byte ranges reported yet");
         }
         return;
     }
@@ -96,7 +96,7 @@ fn chunk_map(ui: &mut egui::Ui, item: &model::Item, routes: Option<&Counts>) {
                     let network=p.worker.filter(|_|item.live.is_some() && done<len).and_then(|id|s.connections.iter().find(|c|c.id==id && matches!(c.status,mdm_engine::download::ConnStatus::Receiving))).and_then(|c|routes?.0.get(c.lane));
                     if let Some(name)=network {paint.with_clip_rect(r.intersect(ui.clip_rect())).text(r.center()+egui::vec2(0.0,10.0),egui::Align2::CENTER_CENTER,name,font("Body",11.0),Color32::WHITE);}
                     paint.text(r.center()-egui::vec2(0.0,if network.is_some(){9.0}else{0.0}),egui::Align2::CENTER_CENTER,format!("#{n}  {value}"),font("Numbers",12.0),Color32::WHITE);
-                    hover.on_hover_text(format!("Chunk {n} · {state} {}\nByte offsets {}–{}\n{done} of {len} bytes received",network.map(String::as_str).unwrap_or(""),p.start,p.end-1));
+                    hover.on_hover_text(format!("Chunk {n} Â· {state} {}\nByte offsets {}â€“{}\n{done} of {len} bytes received",network.map(String::as_str).unwrap_or(""),p.start,p.end-1));
                 }
             });
         }
@@ -105,7 +105,7 @@ fn chunk_map(ui: &mut egui::Ui, item: &model::Item, routes: Option<&Counts>) {
         ui.colored_label(teal, "Done");
         ui.colored_label(Color32::from_rgb(144, 179, 255), "Partial");
         ui.label("Waiting");
-        ui.small("File order · hover for byte ranges");
+        ui.small("File order Â· hover for byte ranges");
     });
 }
 
@@ -598,7 +598,7 @@ impl BondStatus {
             Self::Secondary => "Eligible as a secondary connection",
             Self::Untracked => "No adapter data for this file",
             Self::Outside => "Not assigned to this file",
-            Self::Waiting => "Assigned to this file · idle",
+            Self::Waiting => "Assigned to this file Â· idle",
             Self::Receiving(rate) if *rate < 10485.76 => {
                 return format!("{:.1} KiB/s for this file", rate / 1024.);
             }
@@ -1118,7 +1118,7 @@ impl Dashboard {
                         }
                     }
                     if ui
-                        .button(if open { "−" } else { "+" })
+                        .button(if open { "âˆ’" } else { "+" })
                         .on_hover_text("Show or hide files")
                         .clicked()
                     {
@@ -1402,9 +1402,9 @@ impl App {
             self.dashboard.notice = if resume && !can_start {
                 "Waiting for an included, unlimited connection to resume.".into()
             } else if resume {
-                format!("{why} · requested resume on available networks")
+                format!("{why} Â· requested resume on available networks")
             } else {
-                format!("{why} · transfer paused")
+                format!("{why} Â· transfer paused")
             };
             if resume {
                 self.stop(id);
@@ -1667,7 +1667,7 @@ impl App {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     minor(
                         ui,
-                        format!("Jetril   ·   Preview {}", super::preview::VERSION.trim()),
+                        format!("Jetril   Â·   Preview {}", super::preview::VERSION.trim()),
                     );
                     if super::preview::pending() && ui.link("Check staged update").clicked() {
                         command = Some((Cmd::CheckUpdates, None));
@@ -1770,7 +1770,7 @@ impl App {
         for (name, limit) in &self.settings.adapter_budget_mib {
             if *limit > 0 {
                 ui.small(format!(
-                    "{name} · {} {:.2} / {limit} MiB",
+                    "{name} Â· {} {:.2} / {limit} MiB",
                     if self.settings.period(name) == 2 {
                         "used this month"
                     } else if self.settings.period(name) == 1 {
@@ -2187,6 +2187,7 @@ impl App {
                 p.rect_filled(bounds, 0, surface());
                 p.vline(bounds.left(), bounds.y_range(), border);
             }
+            let mut checks = std::mem::take(&mut self.dashboard.checks);
             let mut inspector = panel_ui(parent, bounds.shrink2(egui::vec2(17., 16.)), "monitor");
             ScrollArea::vertical()
                 .id_salt("network")
@@ -2210,7 +2211,7 @@ impl App {
                     minor(
                         ui,
                         if self.settings.combine_networks {
-                            format!("Automatic  ·  {mode}")
+                            format!("Automatic  Â·  {mode}")
                         } else {
                             mode.clone()
                         },
@@ -2295,11 +2296,11 @@ impl App {
                             && !self.settings.bonding_exclusions.contains(&a.name)
                             && !self.budget_hit(&a.name);
                         if !allowed {
-                            self.dashboard.checks.remove(&a.name);
+                            checks.remove(&a.name);
                             continue;
                         }
                         let route = mdm_engine::net::route_for(&a.name, &self.dashboard.available);
-                        let result = self.dashboard.checks.get_mut(&a.name)
+                        let result = checks.get_mut(&a.name)
                             .filter(|check| check.current(&route)).map(probe::Check::status);
                         ui.horizontal_wrapped(|ui| {
                             if let Some((label, busy)) = result {
@@ -2310,7 +2311,7 @@ impl App {
                             if ui.small_button(if result.is_some() {"Check again"} else {"Check connection"})
                                 .on_hover_text("Send one HTTPS request to www.gstatic.com through this adapter. Google sees its public IP. Results expire after one minute.")
                                 .clicked() {
-                                self.dashboard.checks.insert(a.name.clone(),probe::Check::start(&self.rt,ui.ctx().clone(),route,self.settings.dns()));
+                                checks.insert(a.name.clone(),probe::Check::start(&self.rt,ui.ctx().clone(),route,self.settings.dns()));
                             }
                         });
                     }
@@ -2350,6 +2351,7 @@ impl App {
                         chunk_map(ui, i, self.dashboard.bytes.get(&i.id));
                     }
                 });
+            self.dashboard.checks = checks;
         }
         if !self.dashboard.removing.is_empty() {
             self.dashboard.removing.retain(|id| {
@@ -2398,7 +2400,7 @@ impl App {
                     );
                     let (unique, repeated, joined) = batch_lines(&self.dashboard.links);
                     ui.label(format!(
-                        "Unique links  {}    ·    Repeats skipped  {}",
+                        "Unique links  {}    Â·    Repeats skipped  {}",
                         unique.len(),
                         repeated
                     ));
@@ -2435,7 +2437,7 @@ impl App {
                                 (page,opts)
                             }).collect::<Vec<_>>();
                             let (tx,rx)=std::sync::mpsc::channel();
-                            self.dashboard.page_note=format!("Reading {} public pages…",jobs.len());
+                            self.dashboard.page_note=format!("Reading {} public pagesâ€¦",jobs.len());
                             let nested=self.dashboard.nested;
                             let worker=self.rt.spawn(async move {
                                 let _=tx.send(expand_listings(jobs,nested).await);
@@ -2453,7 +2455,7 @@ impl App {
                             .filter(|a| !self.settings.bonding_exclusions.contains(&a.name) && !self.budget_hit(&a.name))
                             .map(|a| a.name.as_str())
                             .collect();
-                        ui.label(format!("Automatic  ·  {}", names.join(" + ")));
+                        ui.label(format!("Automatic  Â·  {}", names.join(" + ")));
                     } else {
                         ui.label("System routing");
                     }
@@ -2720,7 +2722,7 @@ impl FileGraph {
                 .min_by(|a, b| (x(a.0) - pos.x).abs().total_cmp(&(x(b.0) - pos.x).abs()))
         {
             paint.vline(x(*t), r.y_range(), egui::Stroke::new(1., Color32::GRAY));
-            let mut label = format!("{:.1}s ago · {total:.2} MiB/s", (*now - *t) as f32 / 1000.);
+            let mut label = format!("{:.1}s ago Â· {total:.2} MiB/s", (*now - *t) as f32 / 1000.);
             for (name, v) in rates {
                 label.push_str(&format!("\n{name}   {v:.2} MiB/s"));
             }
@@ -2805,7 +2807,7 @@ impl FileGraph {
             chunk_map(ui, i, routes);
             ui.separator();
             ui.label(format!(
-                "Source   {}    ·    Resume   {}",
+                "Source   {}    Â·    Resume   {}",
                 i.url.host_str().unwrap_or("Local"),
                 match i.resumable {
                     Some(true) => "Supported",

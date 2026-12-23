@@ -2643,6 +2643,27 @@ impl App {
                 .chain(opts.extra_routes.iter())
                 .map(|r| r.label().unwrap_or_default().to_string())
                 .collect();
+            opts.route_weights = names
+                .iter()
+                .map(|name| {
+                    self.settings
+                        .adapter_weights
+                        .get(name)
+                        .copied()
+                        .unwrap_or(1)
+                })
+                .collect();
+            opts.route_pacing = names
+                .iter()
+                .map(|name| {
+                    self.dashboard
+                        .coolers
+                        .entry(name.clone())
+                        .or_default()
+                        .limiter
+                        .clone()
+                })
+                .collect();
             opts.calendar_reserves = names
                 .iter()
                 .map(|name| match self.settings.period(name) {
@@ -5803,7 +5824,7 @@ impl App {
             self.dirty = true;
         }
         self.record_transfers();
-        self.check_network_changes();
+        self.check_network_changes(ctx);
         self.tick_queues();
         // A download started early behind Download File Info stays quiet until the dialog's
         // answer (Start shows its box then; Cancel drops it).

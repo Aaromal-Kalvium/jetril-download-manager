@@ -62,6 +62,11 @@ impl DebridAccount {
 #[serde(default)]
 pub struct Settings {
     pub combine_networks: bool,
+    pub monitor_networks: bool,
+    pub adapter_aliases: std::collections::BTreeMap<String, String>,
+    pub adapter_weights: std::collections::BTreeMap<String, u8>,
+    pub cooling: std::collections::BTreeMap<String, u32>,
+    pub saved_cooling: Option<std::collections::BTreeMap<String, u32>>,
     pub adapter_budget_mib: std::collections::BTreeMap<String, u64>,
     pub adapter_period: std::collections::BTreeMap<String, u8>,
     pub saved_periods: Option<(std::collections::BTreeMap<String, u8>, bool, bool)>,
@@ -364,12 +369,14 @@ impl Settings {
         !self.global_limit_on
             && !self.speed_limit_on
             && !self.limits_on
+            && self.cooling.values().all(|v| *v == 0)
             && self.adapter_budget_mib.values().all(|n| *n == 0)
     }
 
     pub fn make_unlimited(&mut self) {
         self.unlimited_action = self.unlimited_action.wrapping_add(1);
         if self.saved_caps.is_none() || !self.unlimited() || self.limiter_on_startup {
+            self.saved_cooling = Some(std::mem::take(&mut self.cooling));
             self.saved_periods = Some((
                 self.adapter_period.clone(),
                 self.limiter_on_startup,
@@ -390,6 +397,9 @@ impl Settings {
     }
 
     pub fn restore_limits(&mut self) {
+        if let Some(c) = self.saved_cooling.take() {
+            self.cooling = c;
+        }
         if let Some((periods, startup, global)) = self.saved_periods.take() {
             self.adapter_period = periods;
             self.global_limit_on = global;
@@ -425,6 +435,11 @@ impl Default for Settings {
             saved_periods: None,
             unlimited_action: 0,
             saved_caps: None,
+            monitor_networks: false,
+            adapter_aliases: Default::default(),
+            adapter_weights: Default::default(),
+            cooling: Default::default(),
+            saved_cooling: None,
             adapter_budget_mib: Default::default(),
             monthly_budget: false,
             daily_budget: false,
@@ -1417,6 +1432,10 @@ pub(crate) mod sealed {
 #[test]
 fn unlimited_roundtrip() {
     let mut s = Settings::default();
+    assert!(!s.monitor_networks && s.unlimited());
+    s.cooling.insert("USB".into(), 3);
+    assert!(!s.unlimited());
+    s.adapter_weights.insert("USB".into(), 4);
     assert!(s.adapter_budget_mib.is_empty() && !s.limits_on && s.speed_limit().is_none());
     s.adapter_budget_mib.insert("USB".into(), 4096);
     s.speed_limit_on = true;
@@ -1428,7 +1447,10 @@ fn unlimited_roundtrip() {
     s.make_unlimited();
     let mut s: Settings = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
     assert!(s.adapter_budget_mib.is_empty() && !s.limits_on && s.speed_limit().is_none());
+    assert!(s.cooling.is_empty() && s.unlimited());
+    assert_eq!(s.adapter_weights["USB"], 4);
     s.restore_limits();
+    assert_eq!(s.cooling["USB"], 3);
     assert_eq!(
         (s.period("USB"), s.period("Wi-Fi"), s.period("legacy")),
         (1, 0, 2)

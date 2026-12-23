@@ -2,6 +2,7 @@ use std::time::{Duration, Instant};
 
 #[derive(Default)]
 struct Lane {
+    weight: u8,
     active: usize,
     sample: Option<Instant>,
     bytes: u64,
@@ -28,6 +29,11 @@ impl Control {
             ..Self::default()
         };
         self.lanes.resize_with(count, Lane::default);
+    }
+    pub(super) fn weights(&mut self, weights: &[u8]) {
+        for (lane, w) in self.lanes.iter_mut().zip(weights) {
+            lane.weight = (*w).clamp(1, 10);
+        }
     }
     pub(super) fn enter(&mut self, i: usize) {
         let l = &mut self.lanes[i];
@@ -115,15 +121,30 @@ impl Control {
         // Keep one stream per available network, then weight spare streams by
         // measured aggregate throughput divided by the new stream count.
         let eligible = |&i: &usize| allowed(i) && !self.blocked(i, now);
-        let known = (0..self.lanes.len())
+        let best = (0..self.lanes.len())
             .filter(eligible)
-            .all(|i| self.lanes[i].rate > 0);
+            .map(|i| self.lanes[i].rate)
+            .max()
+            .unwrap_or(0);
         (0..self.lanes.len()).filter(eligible).max_by_key(|&i| {
             let l = &self.lanes[i];
-            let weight = if known { l.rate } else { 1 << 20 };
+            let stale = l.active > 0
+                && l.sample
+                    .is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_secs(2));
+            let estimate = if l.rate == 0 {
+                if best == 0 {
+                    1 << 20
+                } else {
+                    (best / 2).max(1)
+                }
+            } else {
+                l.rate
+            };
+            let weight = estimate.saturating_mul(u64::from(l.weight.max(1)));
             (
                 l.losses > 0 && l.active == 0,
                 l.active == 0,
+                !stale,
                 l.losses == 0,
                 weight / (1 + l.active as u64),
                 i == preferred,
@@ -231,4 +252,24 @@ fn disk_pressure_parks_then_restores_workers() {
     }
     assert_eq!(c.limit, 4);
     assert_eq!(c.wait(now), None);
+}
+
+#[test]
+fn stalled_and_unmeasured_lanes_preserve_known_capacity() {
+    let mut c = Control::default();
+    c.configure(3, 8);
+    for i in 0..3 {
+        c.enter(i);
+    }
+    let now = Instant::now() + Duration::from_secs(1);
+    c.record(0, 2 << 20, now);
+    c.record(1, 8 << 20, now);
+    assert_eq!(c.pick(0, now), 1);
+    c.weights(&[8, 1, 1]);
+    assert_eq!(c.pick(1, now), 0);
+    let later = now + Duration::from_secs(3);
+    c.record(1, 24 << 20, later);
+    assert_eq!(c.pick(0, later), 1);
+    c.throttle(1, None, later);
+    assert_ne!(c.pick(1, later), 1);
 }

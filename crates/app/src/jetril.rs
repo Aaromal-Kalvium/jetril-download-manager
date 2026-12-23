@@ -453,7 +453,8 @@ pub(super) struct Dashboard {
     retired: std::collections::HashMap<String, u64>,
     pub(super) rebinding: std::collections::BTreeSet<u64>,
     pub(super) bindings: std::collections::HashMap<u64, Vec<mdm_engine::Route>>,
-    checks: std::collections::HashMap<String, probe::Check>,
+    checks: std::collections::HashMap<mdm_engine::Route, probe::Check>,
+    pub(super) coolers: std::collections::HashMap<String, probe::Cooler>,
     route_check: Option<std::time::Instant>,
     notice: String,
     pub(super) requested: std::collections::BTreeSet<u64>,
@@ -1285,7 +1286,23 @@ impl App {
             item.speed_history = history;
         }
     }
-    pub(super) fn check_network_changes(&mut self) {
+    pub(super) fn check_network_changes(&mut self, ctx: &egui::Context) {
+        let now = std::time::Instant::now();
+        for (name, c) in &mut self.dashboard.coolers {
+            c.tick(
+                if self.settings.combine_networks {
+                    self.settings.cooling.get(name).copied().unwrap_or(0)
+                } else {
+                    0
+                },
+                now,
+            );
+        }
+        if !self.settings.combine_networks {
+            self.dashboard.checks.clear();
+        } else if self.settings.monitor_networks {
+            ctx.request_repaint_after(std::time::Duration::from_secs(3));
+        }
         if !self.settings.combine_networks {
             self.dashboard.rebinding.clear();
             return;
@@ -1301,10 +1318,40 @@ impl App {
             self.dashboard.available = crate::netwatch::internet_adapters();
             self.dashboard.route_check = Some(std::time::Instant::now());
             self.dashboard.checked = self.dashboard.route_check;
-            let available = &self.dashboard.available;
+            let mut valid = std::collections::HashSet::new();
+            if self.settings.net_adapter.trim().is_empty()
+                && matches!(
+                    self.settings.proxy(),
+                    mdm_engine::Proxy::None | mdm_engine::Proxy::System
+                )
+            {
+                for a in &self.dashboard.available {
+                    if self.settings.bonding_exclusions.contains(&a.name)
+                        || self.budget_hit(&a.name)
+                    {
+                        continue;
+                    }
+                    for (_, route) in probe::families(&mdm_engine::net::route_for(
+                        &a.name,
+                        &self.dashboard.available,
+                    )) {
+                        valid.insert(route);
+                    }
+                }
+            }
             self.dashboard
                 .checks
-                .retain(|name, check| check.current(&mdm_engine::net::route_for(name, available)));
+                .retain(|route, check| valid.contains(route) && check.current(route));
+            if self.settings.monitor_networks && !crate::offscreen() {
+                for route in valid {
+                    self.dashboard
+                        .checks
+                        .entry(route.clone())
+                        .or_insert_with(|| {
+                            probe::Check::start(&self.rt, ctx.clone(), route, self.settings.dns())
+                        });
+                }
+            }
         }
         let desired: std::collections::BTreeSet<_> = self
             .dashboard
@@ -2289,31 +2336,40 @@ impl App {
                             } else {
                                 glyph(ui.painter(), r.center(), 5, c);
                             }
-                            ui.label(RichText::new(&a.name).strong());
+                            let label = self.settings.adapter_aliases.get(&a.name)
+                                .filter(|n| !n.trim().is_empty()).unwrap_or(&a.name);
+                            ui.label(RichText::new(label).strong()).on_hover_text(&a.name);
+                            if self.dashboard.coolers.get(&a.name).is_some_and(|c| c.limiter.get().is_some()) {
+                                minor(ui, "Cooling");
+                            }
                             minor(ui, state.label());
                         });
                         let allowed = direct && self.settings.combine_networks
                             && !self.settings.bonding_exclusions.contains(&a.name)
                             && !self.budget_hit(&a.name);
                         if !allowed {
-                            checks.remove(&a.name);
                             continue;
                         }
                         let route = mdm_engine::net::route_for(&a.name, &self.dashboard.available);
-                        let result = checks.get_mut(&a.name)
-                            .filter(|check| check.current(&route)).map(probe::Check::status);
-                        ui.horizontal_wrapped(|ui| {
-                            if let Some((label, busy)) = result {
-                                minor(ui, label);
-                                ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
-                                if busy { return; }
-                            }
-                            if ui.small_button(if result.is_some() {"Check again"} else {"Check connection"})
-                                .on_hover_text("Send one HTTPS request to www.gstatic.com through this adapter. Google sees its public IP. Results expire after one minute.")
-                                .clicked() {
-                                checks.insert(a.name.clone(),probe::Check::start(&self.rt,ui.ctx().clone(),route,self.settings.dns()));
-                            }
-                        });
+                        for (family, route) in probe::families(&route) {
+                            let result = checks.get_mut(&route)
+                                .filter(|check| check.current(&route)).map(probe::Check::status);
+                            ui.horizontal_wrapped(|ui| {
+                                minor(ui, family);
+                                if let Some((label, busy)) = result {
+                                    minor(ui, label);
+                                    ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+                                    if busy { return; }
+                                }
+                                let action = if result.is_some() { "Check again" } else { "Check connection" };
+                                if ui.small_button(action)
+                                    .on_hover_text("Send one HTTPS request to www.gstatic.com through this adapter. Google sees its public IP. Results expire after one minute.")
+                                    .clicked() {
+                                    let check = probe::Check::start(&self.rt, ui.ctx().clone(), route.clone(), self.settings.dns());
+                                    checks.insert(route, check);
+                                }
+                            });
+                        }
                     }
                     if self.dashboard.available.is_empty() {
                         minor(ui, "No adapters detected. Check your connection.");

@@ -199,6 +199,10 @@ pub struct Options {
     /// Optional reservations on additional routes. The primary must be uncapped.
     pub calendar_reserves: Vec<Option<CalendarGrant>>,
     pub budgets: Vec<Option<(Arc<std::sync::atomic::AtomicU64>, u64)>>,
+    /// Relative preference for spare range workers. Missing entries mean 1.
+    pub route_weights: Vec<u8>,
+    /// Per-adapter pacing shared by concurrent downloads.
+    pub route_pacing: Vec<Arc<Limiter>>,
     /// Newly claimed segmented payload bytes by primary and additional routes.
     pub route_bytes: Option<Arc<[std::sync::atomic::AtomicU64]>>,
     /// A service account that unlocks this download's link first (#44, `crate::unlock`): asked
@@ -324,6 +328,8 @@ impl Default for Options {
             extra_routes: Vec::new(),
             calendar_reserves: Vec::new(),
             budgets: Vec::new(),
+            route_weights: Vec::new(),
+            route_pacing: Vec::new(),
             route_bytes: None,
             unlocker: None,
             proxy: Proxy::None,
@@ -1909,13 +1915,29 @@ async fn run_fresh(
                 let (resp, ..) =
                     get(&client0, final_url, headers, post.as_ref(), agent, cancel).await?;
                 let body = Body::Http(resp);
-                single_stream(body, &file, shared, opts.global.as_deref(), cancel).await?
+                single_stream(
+                    body,
+                    &file,
+                    shared,
+                    opts.global.as_deref(),
+                    opts.route_pacing.first().map(Arc::as_ref),
+                    cancel,
+                )
+                .await?
             }
             Err(e) => return Err(e),
         }
     } else {
         let body = Body::Http(resp);
-        single_stream(body, &file, shared, opts.global.as_deref(), cancel).await?
+        single_stream(
+            body,
+            &file,
+            shared,
+            opts.global.as_deref(),
+            opts.route_pacing.first().map(Arc::as_ref),
+            cancel,
+        )
+        .await?
     };
     verify_part(shared, &dest, checksum.as_ref()).await?;
     finish(shared, file, &dest, size, stamp)
@@ -2100,12 +2122,28 @@ async fn run_fresh_ftp(
                 *shared.planner.lock().unwrap() = None;
                 shared.view.lock().unwrap().resumable = Some(false);
                 let t = cancellable(cancel, site.open_at(0, Some(size))).await?;
-                single_stream(Body::Ftp(t), &file, shared, opts.global.as_deref(), cancel).await?
+                single_stream(
+                    Body::Ftp(t),
+                    &file,
+                    shared,
+                    opts.global.as_deref(),
+                    opts.route_pacing.first().map(Arc::as_ref),
+                    cancel,
+                )
+                .await?
             }
             Err(e) => return Err(e),
         }
     } else {
-        single_stream(first, &file, shared, opts.global.as_deref(), cancel).await?
+        single_stream(
+            first,
+            &file,
+            shared,
+            opts.global.as_deref(),
+            opts.route_pacing.first().map(Arc::as_ref),
+            cancel,
+        )
+        .await?
     };
     verify_part(shared, &dest, opts.checksum.as_ref()).await?;
     finish(shared, file, &dest, size, stamp)
@@ -2187,6 +2225,9 @@ async fn checked_stream(
         }
         let paid = async {
             ctx.shared.limiter.acquire(n).await;
+            if let Some(p) = ctx.opts.route_pacing.first() {
+                p.acquire(n).await;
+            }
             if let Some(global) = &ctx.opts.global {
                 global.acquire(n).await;
             }
@@ -3114,6 +3155,11 @@ async fn supervise(ctx: Arc<Ctx>, first: Option<Body>) -> Result<(), Error> {
         .lock()
         .unwrap()
         .configure(1 + ctx.extra_clients.len(), max as usize);
+    ctx.shared
+        .adaptive
+        .lock()
+        .unwrap()
+        .weights(&ctx.opts.route_weights);
     // A POST the server hasn't shown to take ranges: one connection, until a 206 says the
     // others may follow (a second POST may do the form's work twice).
     let mut held = ctx.wait_for_ranges;
@@ -3835,6 +3881,9 @@ async fn receive(
                 // wait (under a low limit it is seconds long; Stop used to wait it out).
                 let paid = async {
                     ctx.shared.limiter.acquire(want).await;
+                    if let Some(p) = ctx.opts.route_pacing.get(credited) {
+                        p.acquire(want).await;
+                    }
                     if let Some(g) = &ctx.opts.global {
                         g.acquire(want).await;
                     }
@@ -3871,6 +3920,9 @@ async fn receive(
                 // Claimed bytes can't be taken over, so a lost segment has an empty buffer.
                 let refund = |n: u64| {
                     ctx.shared.limiter.refund(n);
+                    if let Some(p) = ctx.opts.route_pacing.get(credited) {
+                        p.refund(n);
+                    }
                     if let Some(g) = &ctx.opts.global {
                         g.refund(n);
                     }
@@ -4049,6 +4101,7 @@ async fn single_stream(
     file: &Arc<File>,
     shared: &Arc<Shared>,
     global: Option<&Limiter>,
+    pacing: Option<&Limiter>,
     cancel: &CancellationToken,
 ) -> Result<u64, Error> {
     shared.conn(0, |c| c.status = ConnStatus::Receiving);
@@ -4063,6 +4116,9 @@ async fn single_stream(
         // Stop ends a limiter's wait too (under a low limit it is seconds long).
         let paid = async {
             shared.limiter.acquire(chunk.len() as u64).await;
+            if let Some(p) = pacing {
+                p.acquire(chunk.len() as u64).await;
+            }
             if let Some(g) = global {
                 g.acquire(chunk.len() as u64).await;
             }

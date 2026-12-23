@@ -486,7 +486,9 @@ impl OptionsDialog {
         panel.small("Unlimited suspends saved file speed limits when you save.");
         panel.separator();
         panel.label(egui::RichText::new("Network adapters").strong());
-        panel.small("Select the connections to use. Click Unlimited to set a data limit.");
+        panel.checkbox(&mut self.s.monitor_networks, "Check IPv4 and IPv6 every minute via Google")
+            .on_hover_text("When bonding is on, each eligible address family contacts www.gstatic.com. Google sees your public IP. Checks use data outside file budgets.");
+
         let online = crate::netwatch::internet_adapters()
             .into_iter()
             .map(|a| a.name)
@@ -494,6 +496,14 @@ impl OptionsDialog {
         let mut names = online.clone();
         names.extend(self.s.adapter_budget_mib.keys().cloned());
         names.extend(self.s.bonding_exclusions.iter().cloned());
+        names.extend(
+            self.s
+                .adapter_aliases
+                .keys()
+                .chain(self.s.cooling.keys())
+                .chain(self.s.adapter_weights.keys())
+                .cloned(),
+        );
         if let Some(saved) = &self.s.saved_caps {
             names.extend(saved.0.keys().cloned());
         }
@@ -543,6 +553,23 @@ impl OptionsDialog {
                                 *budget = 0;
                             }
                         }
+                    });
+                    ui.push_id(&name, |ui| {
+                        ui.collapsing("Name, priority and phone cooling", |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.add(egui::TextEdit::singleline(self.s.adapter_aliases.entry(name.clone()).or_default()).hint_text("Display name").desired_width(120.).char_limit(36));
+                                ui.label("Weight");
+                                ui.add(egui::DragValue::new(self.s.adapter_weights.entry(name.clone()).or_insert(1)).range(1..=10));
+                            });
+                            ui.small("Higher weights favor this connection for extra chunks on new downloads.");
+                            let rate=self.s.cooling.entry(name.clone()).or_default();
+                            let mut enabled=*rate>0;
+                            ui.horizontal_wrapped(|ui|{
+                                if ui.checkbox(&mut enabled,"Phone cooling").changed(){*rate=if enabled {2}else{0};}
+                                if enabled {ui.add(egui::DragValue::new(rate).range(1..=1000).suffix(" MiB/s"));}
+                            });
+                            if enabled {ui.small("Limits sustained traffic after 3 minutes above this rate. Releases after 1 minute of light use.");}
+                        });
                     });
                 }
             });

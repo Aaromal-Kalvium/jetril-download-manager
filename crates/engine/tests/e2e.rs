@@ -1929,6 +1929,35 @@ fn lab_options(peers: &[u8], size: usize) -> Options {
 }
 
 #[tokio::test]
+async fn shared_adapter_pacing_preserves_file_integrity() {
+    let server = server("").await;
+    let dir = tempfile::tempdir().unwrap();
+    let limiter = std::sync::Arc::new(mdm_engine::limiter::Limiter::new(Some(2 << 20)));
+    let start = std::time::Instant::now();
+    let launch = |name| {
+        let mut opts = lab_options(&[1], 4 << 20);
+        opts.route_pacing.push(limiter.clone());
+        Download::start(
+            Request {
+                url: server
+                    .url(&format!("/gen/4M/{name}.bin?seed=23"))
+                    .parse()
+                    .unwrap(),
+                headers: Default::default(),
+                dest: Destination::Dir(dir.path().to_owned()),
+            },
+            opts,
+        )
+    };
+    let a = launch("first");
+    let b = launch("second");
+    a.wait().await.unwrap();
+    b.wait().await.unwrap();
+    assert!(start.elapsed() >= std::time::Duration::from_secs(3));
+    assert_eq!(limiter.taken(), 8 << 20);
+}
+
+#[tokio::test]
 async fn local_bond_comparison() {
     use std::sync::atomic::Ordering;
     const SIZE: usize = 24 << 20;

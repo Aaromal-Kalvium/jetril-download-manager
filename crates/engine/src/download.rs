@@ -2225,11 +2225,11 @@ async fn checked_stream(
         }
         let paid = async {
             ctx.shared.limiter.acquire(n).await;
-            if let Some(p) = ctx.opts.route_pacing.first() {
-                p.acquire(n).await;
-            }
             if let Some(global) = &ctx.opts.global {
                 global.acquire(n).await;
+            }
+            if let Some(p) = ctx.opts.route_pacing.first() {
+                p.acquire(n).await;
             }
         };
         tokio::select! {_=cancel.cancelled()=>return Err(Error::Cancelled),_=paid=>{}}
@@ -3881,11 +3881,11 @@ async fn receive(
                 // wait (under a low limit it is seconds long; Stop used to wait it out).
                 let paid = async {
                     ctx.shared.limiter.acquire(want).await;
-                    if let Some(p) = ctx.opts.route_pacing.get(credited) {
-                        p.acquire(want).await;
-                    }
                     if let Some(g) = &ctx.opts.global {
                         g.acquire(want).await;
+                    }
+                    if let Some(p) = ctx.opts.route_pacing.get(credited) {
+                        p.acquire(want).await;
                     }
                 };
                 tokio::select! {
@@ -4116,11 +4116,11 @@ async fn single_stream(
         // Stop ends a limiter's wait too (under a low limit it is seconds long).
         let paid = async {
             shared.limiter.acquire(chunk.len() as u64).await;
-            if let Some(p) = pacing {
-                p.acquire(chunk.len() as u64).await;
-            }
             if let Some(g) = global {
                 g.acquire(chunk.len() as u64).await;
+            }
+            if let Some(p) = pacing {
+                p.acquire(chunk.len() as u64).await;
             }
         };
         tokio::select! {

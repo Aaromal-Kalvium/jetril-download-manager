@@ -94,7 +94,19 @@ impl Limiter {
     pub async fn acquire(&self, n: u64) {
         let wait = self.take(n);
         if !wait.is_zero() {
+            // A worker may be dropped during the wait when another worker
+            // finishes the range. Do not leave its reservation on the bucket.
+            struct Pending<'a>(&'a Limiter, u64);
+            impl Drop for Pending<'_> {
+                fn drop(&mut self) {
+                    if self.1 != 0 {
+                        self.0.refund(self.1);
+                    }
+                }
+            }
+            let mut pending = Pending(self, n);
             tokio::time::sleep(wait).await;
+            pending.1 = 0;
         }
     }
 }
@@ -102,6 +114,17 @@ impl Limiter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cancelled_wait_returns_reservation() {
+        let limiter = Limiter::new(Some(1));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), limiter.acquire(100))
+                .await
+                .is_err()
+        );
+        assert_eq!(limiter.taken(), 0);
+    }
 
     #[tokio::test]
     async fn limits_average_rate() {

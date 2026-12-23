@@ -293,6 +293,7 @@ impl Updates {
         self.press = true;
     }
 
+    #[cfg(not(windows))]
     pub fn check(rt: &tokio::runtime::Handle, ctx: &egui::Context) -> Self {
         Updates {
             slot: Some(check(rt, ctx)),

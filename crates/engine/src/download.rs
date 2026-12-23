@@ -133,13 +133,18 @@ fn reserve_payload(
     overlap: u64,
 ) -> u64 {
     let grant = |old: u64| limit.saturating_sub(old).min(wanted);
-    spent
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
-            let n = grant(old);
-            (n > overlap).then_some(old + n)
-        })
-        .map(grant)
-        .unwrap_or(0)
+    // Keep the workspace's Rust 1.95 minimum while reserving across concurrent workers.
+    let mut old = spent.load(Ordering::Relaxed);
+    loop {
+        let n = grant(old);
+        if n <= overlap {
+            return 0;
+        }
+        match spent.compare_exchange_weak(old, old + n, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return n,
+            Err(actual) => old = actual,
+        }
+    }
 }
 #[test]
 fn concurrent_budget() {

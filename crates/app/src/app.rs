@@ -195,8 +195,15 @@ enum RssEvent {
 }
 
 /// A download's standing (a gone one counts as complete: nothing to start).
-fn member_in(members: &std::collections::HashMap<u64, Member>, id: u64) -> Member {
-    members.get(&id).copied().unwrap_or(Member::Complete)
+type Members = std::collections::HashMap<u64, (Member, model::PackagePriority)>;
+fn priority_in(members: &Members, id: u64) -> model::PackagePriority {
+    members.get(&id).map(|entry| entry.1).unwrap_or_default()
+}
+fn member_in(members: &Members, id: u64) -> Member {
+    members
+        .get(&id)
+        .map(|entry| entry.0)
+        .unwrap_or(Member::Complete)
 }
 
 /// A file move's answer, from its thread.
@@ -5038,10 +5045,18 @@ impl App {
     }
 
     /// Every download's standing for the queues, by id.
-    fn members(&self, now: Instant) -> std::collections::HashMap<u64, Member> {
+    fn members(&self, now: Instant) -> Members {
         self.items
             .iter()
-            .map(|i| (i.id, self.member_of(i, now)))
+            .map(|i| {
+                (
+                    i.id,
+                    (
+                        self.member_of(i, now),
+                        i.package.as_ref().map(|p| p.priority).unwrap_or_default(),
+                    ),
+                )
+            })
             .collect()
     }
 
@@ -5096,27 +5111,6 @@ impl App {
         self.dirty = true;
     }
 
-    // Keep the user's stored queue order. Sort a scheduling snapshot only for custom
-    // priorities, preserving the order of peers and the number of occupied slots.
-    fn ordered_queue<'a>(&self, q: &'a Queue) -> std::borrow::Cow<'a, Queue> {
-        let priorities: HashMap<_, _> = self
-            .items
-            .iter()
-            .filter_map(|item| {
-                let p = item.package.as_ref()?.priority;
-                (p != model::PackagePriority::Normal).then_some((item.id, p))
-            })
-            .collect();
-        if priorities.is_empty() {
-            return std::borrow::Cow::Borrowed(q);
-        }
-        let mut sorted = q.clone();
-        sorted
-            .items
-            .sort_by_key(|id| priorities.get(id).copied().unwrap_or_default());
-        std::borrow::Cow::Owned(sorted)
-    }
-
     // Standalone downloads can also be selected. Give them the main queue's concurrency cap.
     fn start_requested(&mut self, now: Instant) {
         if self.dashboard.requested.is_empty() || (self.settings.limits_on && self.quota.blocked) {
@@ -5125,7 +5119,7 @@ impl App {
         let members = self.members(now);
         self.dashboard
             .requested
-            .retain(|id| matches!(members.get(id), Some(Member::Waiting)));
+            .retain(|id| member_in(&members, *id) == Member::Waiting);
         let mut left = self.dashboard.requested.clone();
         left.extend(self.items.iter().filter(|i| i.live.is_some()).map(|i| i.id));
         for q in &self.queues {
@@ -5135,12 +5129,13 @@ impl App {
         }
         let mut starts = Vec::new();
         for (index, q) in self.queues.iter().enumerate() {
-            let mut scoped = q.clone();
-            if index == 0 {
-                scoped.items.extend(left.iter().copied());
-            }
-            starts.extend(queue::to_start(
-                &self.ordered_queue(&scoped),
+            let extra = left
+                .iter()
+                .copied()
+                .take(if index == 0 { left.len() } else { 0 });
+            starts.extend(queue::prioritized(
+                q,
+                extra,
                 |id| {
                     let m = member_in(&members, id);
                     if m == Member::Running || self.dashboard.requested.contains(&id) {
@@ -5149,6 +5144,7 @@ impl App {
                         Member::Held
                     }
                 },
+                |id| priority_in(&members, id),
                 now,
             ));
         }
@@ -5188,15 +5184,18 @@ impl App {
             }
             // Each download's standing, looked up once (a linear search per queued id before).
             let members = self.members(now);
-            let starts = queue::to_start(
-                &self.ordered_queue(&self.queues[q]),
+            let starts = queue::prioritized(
+                &self.queues[q],
+                std::iter::empty(),
                 |id| member_in(&members, id),
+                |id| priority_in(&members, id),
                 now,
             );
+            let started = !starts.is_empty();
             for id in starts {
                 self.start(id, false);
             }
-            let members = self.members(now);
+            let members = if started { self.members(now) } else { members };
             if queue::finished(&self.queues[q], |id| member_in(&members, id)) {
                 self.queues[q].running = false;
                 self.queue_done(q);
@@ -7986,7 +7985,10 @@ impl App {
             .filter_map(|i| i.package.as_ref().map(|p| p.id))
             .max()
             .unwrap_or(0);
-        let mut added = Vec::new();
+        let before = self.items.len();
+        let count: usize = packages.iter().map(|p| p.links.len()).sum();
+        self.items.reserve(count);
+        self.queues[0].items.reserve(count);
         for (id, pk) in (last + 1..).zip(packages) {
             let tag = crate::model::PackageTag {
                 id,
@@ -8033,21 +8035,20 @@ impl App {
                     context,
                     crate::i18n::mark("by Link grabber"),
                 );
-                if let Some(i) = self.items.iter_mut().find(|i| i.id == id) {
-                    i.package = Some(tag.clone());
-                    i.checksum = checksum;
-                }
-                // A name the server didn't give (none looked up) may still change.
-                if size.is_none() && pk.prefix.is_empty() {
-                    self.name_guessed(id, true);
-                }
+                let item = self
+                    .items
+                    .last_mut()
+                    .expect("push_item appended a download");
+                debug_assert_eq!(item.id, id);
+                item.package = Some(tag.clone());
+                item.checksum = checksum;
+                item.name_from_url = size.is_none() && pk.prefix.is_empty();
                 self.queues[0].items.push(id);
-                added.push(id);
             }
         }
         self.dirty = true;
         // Start runs the main queue (its files at once, as Options → Queue sets).
-        if start && !added.is_empty() {
+        if start && self.items.len() > before {
             // Importing another batch must not release a package paused by hand.
             self.queues[0].running = true;
             self.tick_queues();
@@ -9718,7 +9719,7 @@ fn batch_crash_restart() {
                 assert!(app.items.is_empty());
                 assert_eq!(picks.len(), 2);
                 app.add_grabbed(false, vec![picks.remove(0)]);
-                assert_eq!(app.items.len(), 200);
+                assert_eq!(app.items.len(), 2000);
                 if phase == "saved" {
                     let ids = app.items.iter().map(|i| i.id).collect::<Vec<_>>();
                     app.control_files(&ids, false);
@@ -9742,7 +9743,7 @@ fn batch_crash_restart() {
                 }
             }
             "restore" => {
-                assert_eq!(app.items.len(), 200);
+                assert_eq!(app.items.len(), 2000);
                 app.commit_review(false, picks);
             }
             "verify" => assert!(picks.is_empty()),
@@ -9751,16 +9752,16 @@ fn batch_crash_restart() {
         let mut ids = std::collections::HashSet::new();
         let mut urls = std::collections::HashSet::new();
         for item in &app.items {
-            let n: usize = item.url.path()[5..8].parse().unwrap();
-            assert!(n < 500 && !n.is_multiple_of(5));
+            let n: usize = item.url.path()[5..9].parse().unwrap();
+            assert!(n < 5000 && !n.is_multiple_of(5));
             assert!(urls.insert(n) && ids.insert(item.id));
             assert_eq!(
                 item.dest,
-                dir.join((n / 250).to_string())
-                    .join(format!("file{n:03}.bin"))
+                dir.join((n / 2500).to_string())
+                    .join(format!("file{n:04}.bin"))
             );
         }
-        assert_eq!(ids.len(), 400);
+        assert_eq!(ids.len(), 4000);
         if phase == "verify" {
             let first = app.items[0].package.as_ref().unwrap().id;
             let group: Vec<_> = app
@@ -9769,7 +9770,7 @@ fn batch_crash_restart() {
                 .filter(|i| i.package.as_ref().unwrap().id == first)
                 .map(|i| i.id)
                 .collect();
-            assert_eq!(group.len(), 200);
+            assert_eq!(group.len(), 2000);
             for i in &app.items {
                 let tag = i.package.as_ref().unwrap();
                 assert_eq!(i.paused_by_user, tag.id == first);
@@ -9793,10 +9794,10 @@ fn batch_crash_restart() {
             assert_eq!(member_in(&members, group[0]), Member::Waiting);
             assert_eq!(member_in(&members, group[1]), Member::Held);
             app.control_files(&group, true);
-            assert_eq!(app.dashboard.requested.len(), 200);
+            assert_eq!(app.dashboard.requested.len(), 2000);
             assert!(!app.queues[0].running);
         }
-        assert_eq!(app.queues[0].items.len(), 400);
+        assert_eq!(app.queues[0].items.len(), 4000);
         for id in &app.queues[0].items {
             assert!(ids.remove(id));
         }
@@ -10126,12 +10127,25 @@ fn live_package_pause() {
     click(&mut app, "Package settings");
     click(&mut app, "Low");
     click(&mut app, "Save package");
-    assert_eq!(app.ordered_queue(&app.queues[0]).items, vec![2, 4, 1, 3]);
+    let scheduled = |app: &App| {
+        let now = Instant::now();
+        let members = app.members(now);
+        let mut q = app.queues[0].clone();
+        q.files_at_once = 4;
+        queue::prioritized(
+            &q,
+            std::iter::empty(),
+            |id| member_in(&members, id),
+            |id| priority_in(&members, id),
+            now,
+        )
+    };
+    assert_eq!(scheduled(&app), vec![2, 4, 1, 3]);
     assert_eq!(app.queues[0].items, vec![1, 2, 3, 4]);
     click(&mut app, "Package settings");
     click(&mut app, "Normal");
     click(&mut app, "Save package");
-    assert_eq!(app.ordered_queue(&app.queues[0]).items, vec![1, 2, 3, 4]);
+    assert_eq!(scheduled(&app), vec![1, 2, 3, 4]);
     click(&mut app, "+");
     click(&mut app, "Pause file");
     assert_eq!(app.items[0].status, Status::Stopped);

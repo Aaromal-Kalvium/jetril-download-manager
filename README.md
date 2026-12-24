@@ -1,8 +1,14 @@
-# Jetril for Windows - Preview 30 development
+# Jetril for Windows - Preview 31 development
 
 Jetril is an independent fork of [Mister Download Manager](https://github.com/anefzaoui/misterdownloadmanager). It can split a supported file across Wi-Fi, Ethernet and USB tethering. One connection is enough for ordinary downloads. The server must support byte ranges for bonding, and combining connections can be slower on some networks.
 
 **Modified 21 December 2026.** This source snapshot packages the 0.5.2-based Jetril changes, including the Windows dashboard, multi-adapter range scheduling, adapter budgets, persistent transfer graphs, Link Grabber recovery, page import and a local signed update flow. See [Changes and licensing](NOTICE.md). Original credits and warranty notices remain in place.
+
+## Preview 31 large batches
+
+Link Grabber groups imported links by package and shows 100 results per page in the extension. **Select filtered** applies across pages. Browser batches are limited to 5,000 links and 1 MiB per message.
+
+The scheduler fills free slots by package priority, preserving queue order within each priority. Paused files stay paused. Recovery checkpoints keep a digest of the last saved review in memory.
 
 ## Preview 30 consolidation
 

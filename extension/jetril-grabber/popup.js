@@ -24,16 +24,20 @@ function update() {
   el("all").checked = !!n && n === visible.length;
   el("all").indeterminate = n > 0 && n < visible.length;
   el("save").disabled = el("copy").disabled = !n;
-  el("send").disabled = sending || !n || batch() === sentBatch;
+  el("send").disabled = sending || !n || (!!sentBatch && batch() === sentBatch);
   el("send").textContent = sending ? "Sendingâ€¦" : "Send to Jetril";
   el("status").textContent = message || (n + " selected in this view");
   if (!error && !message.startsWith("Scan limit")) message = "";
 }
+const pageSize = 100;
+let offset = 0;
+el("prev").onclick = () => showPage(offset - pageSize);
+el("next").onclick = () => showPage(offset + pageSize);
 function draw() {
   const query = el("search").value.toLowerCase().trim();
   const kind = el("kind").value;
   visible = items.filter(i => (!buttonsOnly || i.button) && (!selectionOnly || i.selected) && (kind === "new" ? i.fresh : !kind || i.kind === kind)
-    && (i.name+" "+i.href).toLowerCase().includes(query));
+    && (!query || (i.name+" "+i.href).toLowerCase().includes(query)));
   el("page").setAttribute("aria-pressed", String(!selectionOnly && !buttonsOnly));
   el("buttons").setAttribute("aria-pressed",String(buttonsOnly));
   el("highlight").setAttribute("aria-pressed", String(selectionOnly));
@@ -42,9 +46,17 @@ function draw() {
   el("empty").textContent = error || (!items.length ? "No links found. Open a page containing links and scan again." :
     buttonsOnly && !items.some(i => i.button) ? "No file buttons found. Finish verification, then scan again." :
     selectionOnly && !items.some(i => i.selected) ? "Highlight links on the page, then reopen Jetril." : "Try another search or file type.");
+  showPage(0);
+}
+function showPage(start) {
+  offset = Math.max(0, start);
+  el("pager").hidden = visible.length <= pageSize;
+  el("prev").disabled = !offset;
+  el("next").disabled = offset + pageSize >= visible.length;
+  el("position").textContent = (1 + offset / pageSize) + "/" + Math.ceil(visible.length / pageSize);
   const list = el("list");
   const rows = document.createDocumentFragment();
-  for (const item of visible) {
+  for (const item of visible.slice(offset, offset + pageSize)) {
     const row = document.createElement("label");
     row.className = "row";
     const check = document.createElement("input");

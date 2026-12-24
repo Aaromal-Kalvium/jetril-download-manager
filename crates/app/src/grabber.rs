@@ -51,7 +51,7 @@ pub enum LinkState {
 
 /// Which package a link goes in: a split archive's volumes together, else the links of one page,
 /// else "Various files".
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Origin {
     /// Volumes of one archive on one host (`movie.part1.rar`, `movie.part2.rar`).
     Volumes {
@@ -66,6 +66,16 @@ pub enum Origin {
 }
 
 impl Origin {
+    fn key(&self) -> Self {
+        match self {
+            Self::Volumes { host, base } => Self::Volumes {
+                host: host.clone(),
+                base: base.to_lowercase(),
+            },
+            _ => self.clone(),
+        }
+    }
+
     /// Where the link `url` named `name` (found on page `referer`) belongs.
     pub fn of(url: &Url, name: &str, referer: Option<&str>) -> Origin {
         let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
@@ -109,12 +119,13 @@ impl Origin {
 
 /// A web page's name rather than a file's (IDM's "Hide HTML files").
 pub fn web_page(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    let ext = lower.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
-    matches!(
-        ext,
-        "htm" | "html" | "shtml" | "xhtml" | "php" | "asp" | "aspx" | "jsp" | "cgi"
-    )
+    name.rsplit_once('.').is_some_and(|(_, ext)| {
+        [
+            "htm", "html", "shtml", "xhtml", "php", "asp", "aspx", "jsp", "cgi",
+        ]
+        .iter()
+        .any(|e| ext.eq_ignore_ascii_case(e))
+    })
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -225,7 +236,7 @@ pub struct Grabber {
     rule_folder: String,
     rule_note: String,
     recovery_path: Option<PathBuf>,
-    last_saved: String,
+    last_saved: Option<[u8; 32]>,
     last_check: Option<std::time::Instant>,
     recovery_status: String,
     pub existing: std::collections::HashSet<String>,
@@ -349,7 +360,8 @@ impl Grabber {
         let mut eligible = vec![true; self.packages.len()];
         for l in &self.links {
             eligible[l.pkg] &= !l.known
-                && (l.name.to_lowercase().contains(&pattern)
+                && (pattern.is_empty()
+                    || l.name.to_lowercase().contains(&pattern)
                     || l.url.host_str().unwrap_or_default().contains(&pattern));
         }
         for (p, matches) in self.packages.iter_mut().zip(eligible) {
@@ -425,9 +437,15 @@ impl Grabber {
         sets
     }
 
+    #[cfg(test)]
     fn gaps(&self) -> Vec<String> {
-        self.part_sets()
-            .iter()
+        self.gaps_for(&self.part_sets())
+    }
+    fn gaps_for(
+        &self,
+        sets: &std::collections::BTreeMap<ArchiveKey, std::collections::BTreeSet<u32>>,
+    ) -> Vec<String> {
+        sets.iter()
             .flat_map(|(k, i)| Self::issues(k, i, self.totals.get(k).copied().unwrap_or(0)))
             .collect()
     }
@@ -557,11 +575,13 @@ impl Grabber {
                 std::fs::remove_file(p).map_err(|e| e.to_string())?;
             }
             self.recovery_path = None;
-            self.last_saved.clear();
+            self.last_saved = None;
             return Ok(());
         }
         let data = self.review_data()?;
-        if data == self.last_saved {
+        use sha2::{Digest, Sha256};
+        let fingerprint: [u8; 32] = Sha256::digest(data.as_bytes()).into();
+        if self.last_saved == Some(fingerprint) {
             return Ok(());
         }
         let stamp = std::time::SystemTime::now()
@@ -577,13 +597,13 @@ impl Grabber {
             }
         };
         let tmp = path.with_extension(format!("{stamp}.tmp"));
-        self.save_review(&tmp)?;
+        Self::write_review(&tmp, &data)?;
         if let Err(e) = std::fs::rename(&tmp, &path) {
             let _ = std::fs::remove_file(tmp);
             return Err(e.to_string());
         }
         self.recovery_path = Some(path);
-        self.last_saved = data;
+        self.last_saved = Some(fingerprint);
         Ok(())
     }
 
@@ -605,11 +625,18 @@ impl Grabber {
         {
             return Err("Save requires non-private HTTP(S) links.".into());
         }
-        let rows: Vec<_> = self
-            .links
-            .iter()
-            .map(|l| (l.url.as_str(), l.pkg, &l.name, l.on))
-            .collect();
+        // Keep the existing on-disk tuple format without a temporary row vector.
+        struct Rows<'a>(&'a [Link]);
+        impl serde::Serialize for Rows<'_> {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.collect_seq(
+                    self.0
+                        .iter()
+                        .map(|l| (l.url.as_str(), l.pkg, &l.name, l.on)),
+                )
+            }
+        }
+        let rows = Rows(&self.links);
         let data = serde_json::to_string(&(
             ("Jetril review 1", &self.packages, rows, self.hide_pages),
             self.totals.iter().collect::<Vec<_>>(),
@@ -618,9 +645,12 @@ impl Grabber {
         Ok(data)
     }
     fn save_review(&self, path: &std::path::Path) -> Result<(), String> {
+        Self::write_review(path, &self.review_data()?)
+    }
+
+    fn write_review(path: &std::path::Path, data: &str) -> Result<(), String> {
         use std::io::Write;
-        let data = self.review_data()?;
-        let sealed = crate::settings::sealed::seal(&data);
+        let sealed = crate::settings::sealed::seal(data);
         if !sealed.starts_with("dpapi:")
             || sealed.len() > 32 * 1024 * 1024
             || crate::settings::sealed::open(&sealed) != data
@@ -664,7 +694,7 @@ impl Grabber {
         {
             return Err(invalid.into());
         }
-        let mut links = vec![];
+        let mut links = Vec::with_capacity(rows.len());
         for (address, pkg, name, on) in rows {
             let url = Url::parse(&address).map_err(|_| invalid)?;
             if !safe_web(&url) || pkg >= packages.len() {
@@ -698,6 +728,7 @@ impl Grabber {
         {
             self.recovery_path = Some(path.to_owned());
         }
+        self.last_saved = None;
         self.current = links[0].pkg;
         self.duplicates = 0;
         self.packages = packages;
@@ -735,7 +766,7 @@ impl Grabber {
             rule_folder: String::new(),
             rule_note: String::new(),
             recovery_path: None,
-            last_saved: String::new(),
+            last_saved: None,
             last_check: None,
             recovery_status: String::new(),
             check_enabled: false,
@@ -751,6 +782,15 @@ impl Grabber {
         let mut seen: std::collections::HashSet<_> =
             self.links.iter().map(|l| address_key(&l.url)).collect();
         let mut changed = std::collections::BTreeSet::new();
+        // Match the first existing package even when the user split one manually.
+        let mut by_origin: std::collections::HashMap<_, _> = self
+            .packages
+            .iter()
+            .enumerate()
+            .rev()
+            .map(|(k, p)| (p.origin.key(), k))
+            .collect();
+        self.links.reserve(found.len());
         for mut d in found {
             let Ok(url) = Url::parse(&d.url) else {
                 continue;
@@ -773,7 +813,9 @@ impl Grabber {
             } else {
                 Origin::of(&url, &name, d.referer.as_deref())
             };
-            let pkg = self.package_for(origin);
+            let pkg = *by_origin
+                .entry(origin.key())
+                .or_insert_with(|| self.push_package(origin));
             self.links.push(Link {
                 found: d,
                 url,
@@ -788,9 +830,7 @@ impl Grabber {
             });
             changed.insert(pkg);
         }
-        for pkg in changed {
-            self.settle(pkg);
-        }
+        self.settle(changed);
         if fresh
             && !cfg!(test)
             && let Some(path) = mdm_ipc::data_dir().map(|d| d.join("auto-batch.json"))
@@ -860,6 +900,10 @@ impl Grabber {
         if let Some(k) = self.packages.iter().position(|p| p.origin.same(&origin)) {
             return k;
         }
+        self.push_package(origin)
+    }
+
+    fn push_package(&mut self, origin: Origin) -> usize {
         self.packages.push(Package {
             prefix: String::new(),
             checks: Default::default(),
@@ -879,24 +923,30 @@ impl Grabber {
     /// A package's defaults after its links changed: the folder of its files' category when
     /// they have one; else none, each file going to its own category's folder (as Import always
     /// did); "Extract when done" when it holds an archive.
-    fn settle(&mut self, k: usize) {
-        let links: Vec<&Link> = self.links.iter().filter(|l| l.pkg == k).collect();
-        let mut cats = links.iter().map(|l| Category::of(&l.name));
-        let first = cats.next().unwrap_or(Category::General);
-        let folder = if cats.all(|c| c == first) {
-            category_folder(first, &self.downloads, &self.dirs)
-                .display()
-                .to_string()
-        } else {
-            String::new()
-        };
-        let archives = links.iter().any(|l| crate::extractq::archive_name(&l.name));
-        let p = &mut self.packages[k];
-        if !p.folder_set {
-            p.folder = folder;
+    fn settle(&mut self, changed: std::collections::BTreeSet<usize>) {
+        if changed.is_empty() {
+            return;
         }
-        if !p.extract_set {
-            p.extract = archives;
+        let groups = self.grouped(|_| true);
+        for k in changed {
+            let mut links = groups[k].iter().map(|&i| &self.links[i]);
+            let mut cats = links.clone().map(|l| Category::of(&l.name));
+            let first = cats.next().unwrap_or(Category::General);
+            let folder = if cats.all(|c| c == first) {
+                category_folder(first, &self.downloads, &self.dirs)
+                    .display()
+                    .to_string()
+            } else {
+                String::new()
+            };
+            let archives = links.any(|l| crate::extractq::archive_name(&l.name));
+            let p = &mut self.packages[k];
+            if !p.folder_set {
+                p.folder = folder;
+            }
+            if !p.extract_set {
+                p.extract = archives;
+            }
         }
     }
 
@@ -905,21 +955,26 @@ impl Grabber {
         blocked(l) || !(self.hide_pages && web_page(&l.name))
     }
 
+    // Index once in input order. Rebuild after edits so regrouping cannot leave stale rows.
+    fn grouped(&self, include: impl Fn(&Link) -> bool) -> Vec<Vec<usize>> {
+        let mut groups = vec![Vec::new(); self.packages.len()];
+        for (i, l) in self.links.iter().enumerate() {
+            if include(l) {
+                groups[l.pkg].push(i);
+            }
+        }
+        groups
+    }
+
     fn visible_rows(&self) -> Vec<Row> {
-        let mut rows = Vec::new();
-        for (k, p) in self.packages.iter().enumerate() {
-            let mut links = self
-                .links
-                .iter()
-                .enumerate()
-                .filter(|(_, l)| l.pkg == k && self.shows(l))
-                .peekable();
-            if links.peek().is_none() {
+        let mut rows = Vec::with_capacity(self.links.len() + self.packages.len());
+        for (k, links) in self.grouped(|l| self.shows(l)).into_iter().enumerate() {
+            if links.is_empty() {
                 continue;
             }
             rows.push(Row::Pkg(k));
-            if p.open {
-                rows.extend(links.map(|(i, _)| Row::Link(i)));
+            if self.packages[k].open {
+                rows.extend(links.into_iter().map(Row::Link));
             }
         }
         rows
@@ -928,14 +983,13 @@ impl Grabber {
     /// Links to look up now (at most `CHECKS` at once, `CHECKS_PER_HOST` from one host): the
     /// caller starts each ([`Grabber::checking`]) with the link's request.
     pub fn to_check(&self) -> Vec<(usize, Url, Imported)> {
-        let busy: Vec<&str> = self
+        let mut hosts: Vec<&str> = self
             .links
             .iter()
             .filter(|l| l.state == LinkState::Checking)
             .map(|l| l.url.host_str().unwrap_or_default())
             .collect();
-        let mut room = CHECKS.saturating_sub(busy.len());
-        let mut hosts = busy.clone();
+        let mut room = CHECKS.saturating_sub(hosts.len());
         let mut out = Vec::new();
         for (i, l) in self.links.iter().enumerate() {
             if room == 0 {
@@ -1052,15 +1106,7 @@ impl Grabber {
                 self.rows = Default::default();
             }
         }
-        for k in moved {
-            self.settle(k);
-        }
-    }
-
-    /// The package `k`'s links shown: all ticked, some, or none.
-    fn ticks(&self, k: usize) -> (usize, usize) {
-        let shown = self.links.iter().filter(|l| l.pkg == k && self.shows(l));
-        shown.fold((0, 0), |(on, n), l| (on + l.on as usize, n + 1))
+        self.settle(moved);
     }
 
     fn tick_package(&mut self, k: usize) {
@@ -1087,14 +1133,14 @@ impl Grabber {
     }
 
     fn picked(&self) -> Vec<Picked> {
-        self.packages
-            .iter()
+        self.grouped(|l| l.will_queue(self.check_enabled, self.hide_pages))
+            .into_iter()
             .enumerate()
-            .filter_map(|(k, p)| {
-                let links: Vec<(Imported, String, Option<u64>)> = self
-                    .links
-                    .iter()
-                    .filter(|l| l.pkg == k && l.will_queue(self.check_enabled, self.hide_pages))
+            .filter_map(|(k, group)| {
+                let p = &self.packages[k];
+                let links: Vec<_> = group
+                    .into_iter()
+                    .map(|i| &self.links[i])
                     .map(|l| (l.found.clone(), l.name.clone(), l.size))
                     .collect();
                 (!links.is_empty()).then(|| Picked {
@@ -1404,7 +1450,7 @@ impl Grabber {
         } else {
             let ready = self.parts(true);
             let mut gaps = mirrors.clone();
-            gaps.extend(self.gaps());
+            gaps.extend(self.gaps_for(&sets));
             for (k, indices) in &sets {
                 let count = indices.difference(&ready[k]).count();
                 if count > 0 {
@@ -1508,13 +1554,16 @@ impl Grabber {
         // i18n: Link grabber check box (IDM's "Hide HTML files"): links to web pages are not shown
         winui::checkbox_light(ui, o + vec2(11.0, 299.0), &mut hide, "Hide web pages", true);
         self.hide_pages = hide;
-        let shown: Vec<&Link> = self.links.iter().filter(|l| self.shows(l)).collect();
-        let ticked = shown.iter().filter(|l| l.on).count();
+        let (ticked, shown) = self
+            .links
+            .iter()
+            .filter(|l| self.shows(l))
+            .fold((0usize, 0usize), |(on, n), l| (on + l.on as usize, n + 1));
         let count = crate::i18n::fmt(
             crate::i18n::t("{n} of {total} selected"),
             &[
                 ("n", &crate::i18n::integer(ticked as u64)),
-                ("total", &crate::i18n::integer(shown.len() as u64)),
+                ("total", &crate::i18n::integer(shown as u64)),
             ],
         );
         // After the check box's caption, however long it is in this language.
@@ -1772,6 +1821,11 @@ impl Grabber {
             return;
         }
         let rows = self.visible_rows();
+        let mut ticks = vec![(0usize, 0usize); self.packages.len()];
+        for l in self.links.iter().filter(|l| self.shows(l)) {
+            ticks[l.pkg].0 += l.on as usize;
+            ticks[l.pkg].1 += 1;
+        }
         // i18n: what a screen reader calls Link grabber's list
         self.rows.name = crate::i18n::t("Links");
         let mut toggle_link = None;
@@ -1806,7 +1860,7 @@ impl Grabber {
                                 flip = Some(n);
                             }
                             winui::tree_expander(clip, pos2(x + 4.0, top + 5.0), pk.open);
-                            let (on_n, all) = this.ticks(n);
+                            let (on_n, all) = ticks[n];
                             let glyph = pos2(x + 16.0, top + 2.0);
                             let mut on = on_n == all;
                             // i18n: Link grabber: a package's row: {n} is its number of links
@@ -1993,12 +2047,15 @@ impl Grabber {
     /// The selected package's name, folder, password and what happens to its archives.
     fn package_box(&mut self, ui: &mut Ui, o: Pos2) {
         let p = ui.painter().clone();
-        let shown = self.visible_rows();
-        let has = |k: usize| shown.contains(&Row::Pkg(k));
-        if !has(self.current) {
-            self.current = (0..self.packages.len()).find(|k| has(*k)).unwrap_or(0);
-        }
-        let enabled = has(self.current);
+        let current = self.current;
+        let selected = self
+            .links
+            .iter()
+            .filter(|l| self.shows(l))
+            .map(|l| l.pkg)
+            .min_by_key(|&k| (k != current, k));
+        self.current = selected.unwrap_or(0);
+        let enabled = selected.is_some();
         // i18n: Link grabber: the box that edits the selected package
         let caption = crate::i18n::t("Package");
         let cw = winui::text_width_font(&p, winui::tahoma_bold(), caption);
@@ -2298,10 +2355,10 @@ impl Grabber {
     pub(crate) fn crash_batch(&mut self, dir: &std::path::Path, phase: &str) -> Vec<Picked> {
         self.check_enabled = false; // Queue only. No network access.
         if phase == "unsaved" {
-            let found = (0..500)
+            let found = (0..5000)
                 .map(|n| Imported {
-                    url: format!("https://example.invalid/file{n:03}.bin"),
-                    referer: Some(format!("https://example.invalid/group{}", n / 250)),
+                    url: format!("https://example.invalid/file{n:04}.bin"),
+                    referer: Some(format!("https://example.invalid/group{}", n / 2500)),
                     ..Default::default()
                 })
                 .collect();
@@ -2315,6 +2372,18 @@ impl Grabber {
                 link.on = n % 5 != 0;
             }
             self.checkpoint().unwrap();
+            let json = self.review_data().unwrap();
+            let saved = self.last_saved.unwrap();
+            assert_eq!(saved.len(), 32);
+            eprintln!(
+                "5000-link recovery snapshot: {} bytes, {} digest bytes",
+                json.len(),
+                saved.len()
+            );
+            let path = self.recovery_path.clone().unwrap();
+            let sealed = std::fs::read(&path).unwrap();
+            self.checkpoint().unwrap();
+            assert_eq!(std::fs::read(path).unwrap(), sealed);
         } else {
             let path = Self::latest_in(&Self::recovery_dir().unwrap()).unwrap();
             self.load_review(&path).unwrap();
@@ -2322,26 +2391,29 @@ impl Grabber {
         let restored = phase == "restore" || phase == "verify";
         let mut seen = std::collections::HashSet::new();
         for l in &self.links {
-            let n: usize = l.name[4..7].parse().unwrap();
-            assert!(seen.insert(n) && n < 500);
+            let n: usize = l.name[4..8].parse().unwrap();
+            assert!(seen.insert(n) && n < 5000);
             assert_eq!(
                 PathBuf::from(&self.packages[l.pkg].folder),
-                dir.join((n / 250).to_string())
+                dir.join((n / 2500).to_string())
             );
-            let already_added = restored && n < 250 && !n.is_multiple_of(5);
+            let already_added = restored && n < 2500 && !n.is_multiple_of(5);
             assert_eq!(l.on, !n.is_multiple_of(5) && !already_added);
             assert_eq!(
                 l.known, already_added,
                 "queued link must stay excluded from batch filters"
             );
         }
-        assert_eq!(self.links.len(), if phase == "verify" { 300 } else { 500 });
+        assert_eq!(
+            self.links.len(),
+            if phase == "verify" { 3000 } else { 5000 }
+        );
         let picks = self.picked();
         if phase == "verify" {
             self.tick_package(0);
-            assert_eq!(self.links.iter().filter(|l| l.on).count(), 50);
+            assert_eq!(self.links.iter().filter(|l| l.on).count(), 500);
             self.apply_filter();
-            assert_eq!(self.links.iter().filter(|l| l.on).count(), 100);
+            assert_eq!(self.links.iter().filter(|l| l.on).count(), 1000);
             assert!(self.links.iter().all(|l| !l.known || !l.on));
         }
         picks
@@ -2945,6 +3017,41 @@ mod tests {
 
     fn grabber() -> Grabber {
         Grabber::new(PathBuf::from("D:\\dl"), Vec::new(), true, false)
+    }
+
+    #[test]
+    fn large_batch_5000() {
+        let mut g = grabber();
+        let links = (0..5000)
+            .map(|i| {
+                link(
+                    &format!("https://files.test/file{i:04}.zip"),
+                    Some(&format!("https://files.test/group{}", i % 2500)),
+                )
+            })
+            .collect();
+        let start = std::time::Instant::now();
+        g.add(links, String::new(), |_| false);
+        let import = start.elapsed();
+        assert_eq!(g.packages.len(), 2500);
+        let start = std::time::Instant::now();
+        for _ in 0..10 {
+            let rows = std::hint::black_box(g.visible_rows());
+            assert_eq!(rows.len(), 7500);
+            assert!(matches!(rows[2], Row::Link(2500)));
+        }
+        let rows = start.elapsed();
+        g.packages[1].open = false;
+        assert_eq!(g.visible_rows().len(), 7498);
+        g.links[1].on = false;
+        g.links[2].state = LinkState::Verify;
+        let start = std::time::Instant::now();
+        let picked = g.picked();
+        let selection = start.elapsed();
+        assert_eq!(picked.iter().map(|p| p.links.len()).sum::<usize>(), 4998);
+        assert_eq!(picked[1].links[0].1, "file2501.zip");
+        assert_eq!(picked[2].links[0].1, "file2502.zip");
+        eprintln!("5000 links: import {import:?}, 10 row builds {rows:?}, selection {selection:?}");
     }
 
     #[test]

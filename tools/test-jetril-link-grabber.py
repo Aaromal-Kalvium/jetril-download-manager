@@ -164,6 +164,37 @@ with sync_playwright() as p, tempfile.TemporaryDirectory() as temp:
         assert page.evaluate('window.normal') == 4
         assert worker.evaluate('globalThis.clicks') == [{'host':host['name'],'data':{'links':['https://fixture.test/movie.7z.001?token=signed%2Btoken']}}]
         print('PASS opt-in click capture, Alt bypass, synthetic clicks, disable and signed URL')
+        page.evaluate("""() => {
+            const links = Array.from({length:5000}, (_,i) => {
+                const a = document.createElement('a');
+                a.href = '/batch' + i + '.zip';
+                a.textContent = 'Part ' + i;
+                return a;
+            });
+            document.body.replaceChildren(...links);
+        }""")
+        popup.click('#refresh')
+        popup.click('#page')
+        expect(popup.locator('#count')).to_have_text('5000 of 5000 links')
+        expect(popup.locator('.row')).to_have_count(100)
+        popup.check('#all')
+        popup.click('#next')
+        expect(popup.locator('#position')).to_have_text('2/50')
+        popup.locator('.row input').first.uncheck()
+        popup.click('#prev')
+        expect(popup.locator('.row input').first).to_be_checked()
+        popup.click('#next')
+        expect(popup.locator('.row input').first).not_to_be_checked()
+        popup.check('#all')
+        popup.click('#send')
+        expect(popup.locator('#send')).to_be_disabled()
+        assert popup.evaluate('window.sent.at(-1).data.links') == [
+            f'https://fixture.test/batch{i}.zip' for i in range(5000)]
+        assert popup.evaluate("document.body.scrollWidth <= 410 && document.querySelector('footer').getBoundingClientRect().bottom <= 500")
+        popup.fill('#search','batch4999.zip')
+        expect(popup.locator('.row')).to_have_count(1)
+        expect(popup.locator('#pager')).to_be_hidden()
+        print('PASS 5000 links, bounded rows, cross-page selection and complete export')
         page.goto('about:blank')
         popup.click('#refresh')
         expect(popup.locator('#status')).to_have_text('Page unavailable')

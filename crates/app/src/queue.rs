@@ -157,19 +157,36 @@ pub fn retry_delay(tries: u32) -> Duration {
 
 /// The ids to start now: in queue order, up to `files_at_once` running at once. Failed files
 /// wait at least `RETRY_DELAY` and are skipped after `retries` attempts.
+#[cfg(test)]
 pub fn to_start(q: &Queue, member: impl Fn(u64) -> Member, now: Instant) -> Vec<u64> {
-    let running = q
-        .items
-        .iter()
-        .filter(|id| member(**id) == Member::Running)
-        .count() as u32;
-    let mut free = q.files_at_once.max(1).saturating_sub(running);
-    let mut out = Vec::new();
-    for id in &q.items {
-        if free == 0 {
-            break;
+    prioritized(q, std::iter::empty(), member, |_| Default::default(), now)
+}
+
+/// Count occupied slots before selecting work. Keep only enough candidates to
+/// fill the remaining slots, preserving insertion order within each priority.
+pub fn prioritized(
+    q: &Queue,
+    extra: impl Iterator<Item = u64> + Clone,
+    member: impl Fn(u64) -> Member,
+    priority: impl Fn(u64) -> crate::model::PackagePriority,
+    now: Instant,
+) -> Vec<u64> {
+    use crate::model::PackagePriority;
+    let ids = q.items.iter().copied().chain(extra);
+    let mut free = q.files_at_once.max(1) as usize;
+    for id in ids.clone() {
+        if member(id) == Member::Running {
+            free -= 1;
+            if free == 0 {
+                return Vec::new();
+            }
         }
-        let ready = match member(*id) {
+    }
+    let mut high = Vec::new();
+    let mut normal = Vec::new();
+    let mut low = Vec::new();
+    for id in ids {
+        let ready = match member(id) {
             Member::Waiting => true,
             Member::Failed { at, tries } => {
                 q.schedule.retries.is_none_or(|max| tries < max)
@@ -178,11 +195,23 @@ pub fn to_start(q: &Queue, member: impl Fn(u64) -> Member, now: Instant) -> Vec<
             Member::Running | Member::Complete | Member::Held => false,
         };
         if ready {
-            out.push(*id);
-            free -= 1;
+            match priority(id) {
+                PackagePriority::High => {
+                    high.push(id);
+                    if high.len() == free {
+                        break;
+                    }
+                }
+                PackagePriority::Normal if high.len() + normal.len() < free => normal.push(id),
+                PackagePriority::Low if high.len() + normal.len() + low.len() < free => {
+                    low.push(id)
+                }
+                _ => {}
+            }
         }
     }
-    out
+    high.extend(normal.into_iter().chain(low).take(free - high.len()));
+    high
 }
 
 /// True when the queue has nothing running and nothing it may still start (now or after a
@@ -223,6 +252,54 @@ mod tests {
             items: items.to_vec(),
             ..Queue::new("Main download queue", false)
         }
+    }
+
+    #[test]
+    fn schedule_5000_links() {
+        use crate::model::PackagePriority::*;
+        let mut queue = q(6, &(1..=5000).collect::<Vec<_>>());
+        let now = Instant::now();
+        let state = |id| match id {
+            1 => Member::Held,
+            2 => Member::Failed { at: now, tries: 1 },
+            5000 => Member::Running,
+            _ => Member::Waiting,
+        };
+        let rank = |id| match id {
+            1 | 2 | 4998 | 4999 => High,
+            3 | 4 => Normal,
+            _ => Low,
+        };
+        assert_eq!(
+            prioritized(&queue, std::iter::empty(), state, rank, now),
+            vec![4998, 4999, 3, 4, 5]
+        );
+        queue.files_at_once = 1;
+        assert!(
+            prioritized(
+                &queue,
+                std::iter::empty(),
+                state,
+                |_| panic!("full queue"),
+                now
+            )
+            .is_empty()
+        );
+        queue.files_at_once = 2;
+        assert!(
+            prioritized(
+                &queue,
+                [5001].into_iter(),
+                |id| if id == 5001 {
+                    Member::Running
+                } else {
+                    state(id)
+                },
+                rank,
+                now
+            )
+            .is_empty()
+        );
     }
 
     #[test]

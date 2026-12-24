@@ -9,8 +9,8 @@
 <div class="filters"><label><svg viewBox="0 0 24 24"><circle cx="10" cy="10" r="6.5"/><path d="m15 15 6 6"/></svg>
 <input type="search" id="search" placeholder="Search name or URL" aria-label="Search name or URL"></label>
 <select id="kind" aria-label="File type"><option value="">All types</option><option value="new" disabled>New links</option><option>Archives</option><option>Media</option><option>Documents</option><option>Installers</option><option>Torrents</option><option>Other</option></select></div>
-<div class="bar"><label><input type="checkbox" id="all">Select filtered</label><span id="count"></span>
-<nav id="pager" hidden aria-label="Link pages"><button id="prev" aria-label="Previous page">&lsaquo;</button> <span id="position"></span> <button id="next" aria-label="Next page">&rsaquo;</button></nav></div>
+<div class="bar"><label><input type="checkbox" id="all" title="Select all matching links on every page">Select filtered</label><span id="count"></span>
+<nav id="pager" hidden aria-label="Link pages"><button id="prev" aria-label="Previous page">&lsaquo;</button> <span id="position" aria-live="polite"></span> <button id="next" aria-label="Next page">&rsaquo;</button></nav></div>
 <div id="list"></div>
 <div id="empty" hidden></div>
 </main>

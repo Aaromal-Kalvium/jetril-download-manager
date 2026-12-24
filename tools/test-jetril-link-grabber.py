@@ -195,6 +195,22 @@ with sync_playwright() as p, tempfile.TemporaryDirectory() as temp:
         expect(popup.locator('.row')).to_have_count(1)
         expect(popup.locator('#pager')).to_be_hidden()
         print('PASS 5000 links, bounded rows, cross-page selection and complete export')
+        page.evaluate("""() => {
+            for (const a of document.links) a.search = 'q=' + 'x'.repeat(225);
+        }""")
+        popup.click('#refresh')
+        expect(popup.locator('#count')).to_have_text('5000 of 5000 links')
+        popup.check('#all')
+        expect(popup.locator('#send')).to_be_disabled()
+        expect(popup.locator('#status')).to_contain_text('1 MiB')
+        expect(popup.locator('#copy')).to_be_enabled()
+        popup.fill('#search','batch4999.zip')
+        expect(popup.locator('#send')).to_be_enabled()
+        popup.click('#send')
+        expect(popup.locator('#send')).to_be_disabled()
+        assert popup.evaluate('window.sent.at(-1).data.links') == [
+            'https://fixture.test/batch4999.zip?q=' + 'x'*225]
+        print('PASS oversized selection warning and exact filtered send')
         page.goto('about:blank')
         popup.click('#refresh')
         expect(popup.locator('#status')).to_have_text('Page unavailable')

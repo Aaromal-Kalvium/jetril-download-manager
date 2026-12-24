@@ -1,6 +1,6 @@
 # Preview 31 large-batch checks
 
-The local Windows x64 comparison used Preview 30 commit `33c086a` with the same
+The initial local Windows x64 comparison used Preview 31 commit `2486b8d` and Preview 30 commit `33c086a` with the same
 `large_batch_5000` test added to both builds. Each process imports 5,000 synthetic
 URLs across 2,500 interleaved source pages. It builds the row list ten times,
 collapses a package, excludes one unchecked and one blocked link, and checks
@@ -27,6 +27,17 @@ without GUI rendering, and varies with hardware and other build activity.
   and exclusions. The final queue contains exactly 4,000 unique downloads.
 - `python tools/test-jetril-link-grabber.py` checks selection across pages and
   exports 5,000 links to a simulated native receiver. With all links selected,
-  the Chromium popup used a median 2.68 MB of JavaScript heap after garbage
+  the Link Grabber 1.5.0 Chromium popup used a median 2.68 MB of JavaScript heap after garbage
   collection across three runs, down from 3.98 MB with extension 1.4.0.
   Browser-wide memory and sustained network throughput are outside this test.
+
+## Pre-publication regression checks
+
+- Pasting into a partially queued review must keep queued addresses excluded.
+  URL fragments are display hints. Query strings remain part of the address.
+- If an autosave disappears while a review is open, the next checkpoint must
+  recreate it even when the selections have stayed the same.
+- The compact Add download test uses 5,000 long URLs at three window sizes.
+- Link Grabber 1.5.1 checks the encoded native message size before enabling
+  Send. The browser fixture checks a selection over 1 MiB, then filters to
+  one file and verifies the exact delivered address.

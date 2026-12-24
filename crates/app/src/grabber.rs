@@ -180,6 +180,7 @@ impl Link {
     // Start, Add to queue and review recovery must always agree on the same set.
     fn will_queue(&self, checks: bool, hide_pages: bool) -> bool {
         self.on
+            && !self.known
             && !(hide_pages && web_page(&self.name))
             && !blocked(self)
             && (!checks || self.state == LinkState::Online)
@@ -298,7 +299,9 @@ impl Grabber {
                 continue;
             };
             let url = file_share(url);
-            if !seen.insert(address_key(&url)) {
+            if self.existing.contains(&url[..url::Position::AfterQuery])
+                || !seen.insert(address_key(&url))
+            {
                 continue;
             }
             // The actual path must name a file. A fragment on a replacement is not proof.
@@ -571,8 +574,11 @@ impl Grabber {
 
     fn checkpoint(&mut self) -> Result<(), String> {
         if self.links.is_empty() {
-            if let Some(p) = &self.recovery_path {
-                std::fs::remove_file(p).map_err(|e| e.to_string())?;
+            if let Some(p) = &self.recovery_path
+                && let Err(e) = std::fs::remove_file(p)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(e.to_string());
             }
             self.recovery_path = None;
             self.last_saved = None;
@@ -581,7 +587,9 @@ impl Grabber {
         let data = self.review_data()?;
         use sha2::{Digest, Sha256};
         let fingerprint: [u8; 32] = Sha256::digest(data.as_bytes()).into();
-        if self.last_saved == Some(fingerprint) {
+        if self.last_saved == Some(fingerprint)
+            && self.recovery_path.as_ref().is_some_and(|p| p.is_file())
+        {
             return Ok(());
         }
         let stamp = std::time::SystemTime::now()
@@ -703,7 +711,7 @@ impl Grabber {
             packages[pkg].folder_set = true;
             // A crash after saving the queue can leave an older review on disk.
             // Preserve this marker through bulk selections, just like fresh imports.
-            let known = self.existing.contains(url.as_str());
+            let known = self.existing.contains(&url[..url::Position::AfterQuery]);
             let on = on && !known;
             links.push(Link {
                 url,
@@ -807,7 +815,7 @@ impl Grabber {
                 continue;
             }
             let name = mdm_engine::naming::sanitize(&mdm_engine::naming::file_name(None, &url));
-            let known = known(&url);
+            let known = known(&url) || self.existing.contains(&url[..url::Position::AfterQuery]);
             let origin = if known {
                 Origin::Known
             } else {
@@ -1123,8 +1131,15 @@ impl Grabber {
     }
 
     pub fn keep_unresolved(&mut self) -> bool {
-        self.links
-            .retain(|l| !l.will_queue(self.check_enabled, self.hide_pages));
+        self.links.retain(|l| {
+            if l.will_queue(self.check_enabled, self.hide_pages) {
+                self.existing
+                    .insert(l.url[..url::Position::AfterQuery].to_owned());
+                false
+            } else {
+                true
+            }
+        });
         self.rows = Default::default();
         if let Some(l) = self.links.first() {
             self.current = l.pkg;
@@ -1669,9 +1684,22 @@ impl Grabber {
                 } else {
                     Some(l.url.clone())
                 };
+                let replacement = if paste {
+                    replacement.map(file_share).filter(|url| {
+                        !self.existing.contains(&url[..url::Position::AfterQuery])
+                            && !self.links.iter().enumerate().any(|(n, other)| {
+                                n != i
+                                    && other.url[..url::Position::AfterQuery]
+                                        == url[..url::Position::AfterQuery]
+                            })
+                    })
+                } else {
+                    replacement
+                };
                 if let Some(url) = replacement {
+                    let l = &mut self.links[i];
                     if paste {
-                        l.replace_address(file_share(url));
+                        l.replace_address(url);
                     }
                     l.browser_return = None;
                     l.state = LinkState::Unchecked;
@@ -1681,13 +1709,13 @@ impl Grabber {
                     ui.ctx().request_repaint();
                 } else {
                     self.recovery_error =
-                        "Copy one valid file link. HTTPS links require an HTTPS replacement."
+                        "Use a new file link outside the queue and review. Keep HTTPS for HTTPS links."
                             .into();
                 }
             }
             let hint = if !self.recovery_error.is_empty() {
                 self.recovery_error.as_str()
-            } else if l.browser_return.is_some() {
+            } else if self.links[i].browser_return.is_some() {
                 "Complete verification and return here. Jetril will recheck this link once."
             } else if self.check_enabled {
                 "Verify in your browser. For several files, use Copy links then Paste matching links."
@@ -1821,10 +1849,11 @@ impl Grabber {
             return;
         }
         let rows = self.visible_rows();
-        let mut ticks = vec![(0usize, 0usize); self.packages.len()];
+        let mut ticks = vec![(0usize, 0usize, Some(0u64)); self.packages.len()];
         for l in self.links.iter().filter(|l| self.shows(l)) {
             ticks[l.pkg].0 += l.on as usize;
             ticks[l.pkg].1 += 1;
+            ticks[l.pkg].2 = ticks[l.pkg].2.and_then(|sum| sum.checked_add(l.size?));
         }
         // i18n: what a screen reader calls Link grabber's list
         self.rows.name = crate::i18n::t("Links");
@@ -1860,7 +1889,7 @@ impl Grabber {
                                 flip = Some(n);
                             }
                             winui::tree_expander(clip, pos2(x + 4.0, top + 5.0), pk.open);
-                            let (on_n, all) = ticks[n];
+                            let (on_n, all, total) = ticks[n];
                             let glyph = pos2(x + 16.0, top + 2.0);
                             let mut on = on_n == all;
                             // i18n: Link grabber: a package's row: {n} is its number of links
@@ -1906,11 +1935,6 @@ impl Grabber {
                             } else {
                                 winui::MUTED()
                             };
-                            let total: Option<u64> = links
-                                .iter()
-                                .filter(|l| l.pkg == n && this.shows(l))
-                                .map(|l| l.size)
-                                .sum();
                             let what = match total {
                                 Some(b) => format!("({files}, {})", crate::dialogs::dialog_size(b)),
                                 None => format!("({files})"),
@@ -1942,14 +1966,16 @@ impl Grabber {
                                 .copied()
                                 .collect::<Vec<_>>()
                                 .join(", ");
-                            if winui::row_check(
-                                ui,
-                                clip,
-                                glyph,
-                                &mut on,
-                                &l.name,
-                                ("grabber-link", i),
-                            ) {
+                            if !l.known
+                                && winui::row_check(
+                                    ui,
+                                    clip,
+                                    glyph,
+                                    &mut on,
+                                    &l.name,
+                                    ("grabber-link", i),
+                                )
+                            {
                                 toggle_link = Some(i);
                             }
                             crate::fileicons::paint_at(
@@ -2023,15 +2049,11 @@ impl Grabber {
             }
         }
         if ev.focused {
-            let names: Vec<String> = rows
-                .iter()
-                .map(|r| match *r {
+            self.rows
+                .type_to(ui, "grabber-list", rows.len(), |k| match rows[k] {
                     Row::Pkg(n) => self.packages[n].name.clone(),
                     Row::Link(i) => self.links[i].name.clone(),
-                })
-                .collect();
-            self.rows
-                .type_to(ui, "grabber-list", rows.len(), |k| names[k].clone());
+                });
         }
         if let Some(n) = flip {
             self.packages[n].open = !self.packages[n].open;
@@ -2039,7 +2061,9 @@ impl Grabber {
         if let Some(n) = toggle_pkg {
             self.tick_package(n);
         }
-        if let Some(i) = toggle_link {
+        if let Some(i) = toggle_link
+            && !self.links[i].known
+        {
             self.links[i].on = !self.links[i].on;
         }
     }
@@ -2383,7 +2407,10 @@ impl Grabber {
             let path = self.recovery_path.clone().unwrap();
             let sealed = std::fs::read(&path).unwrap();
             self.checkpoint().unwrap();
-            assert_eq!(std::fs::read(path).unwrap(), sealed);
+            assert_eq!(std::fs::read(&path).unwrap(), sealed);
+            std::fs::remove_file(&path).unwrap();
+            self.checkpoint().unwrap();
+            assert!(path.is_file());
         } else {
             let path = Self::latest_in(&Self::recovery_dir().unwrap()).unwrap();
             self.load_review(&path).unwrap();
@@ -3017,6 +3044,40 @@ mod tests {
 
     fn grabber() -> Grabber {
         Grabber::new(PathBuf::from("D:\\dl"), Vec::new(), true, false)
+    }
+
+    #[test]
+    fn open_review_excludes_queued_links_even_after_repaste() {
+        let mut g = grabber();
+        g.existing.insert("https://files.test/old.zip".into());
+        let old = "https://files.test/old.zip#hint";
+        let fresh = "https://files.test/new.zip?part=1#name";
+        g.add(
+            vec![link(old, None), link(fresh, None)],
+            String::new(),
+            |_| false,
+        );
+        assert!(g.links[0].known && !g.links[0].on);
+        g.links[0].on = true; // A stale checkbox must never queue a known item.
+        assert_eq!(g.picked().iter().map(|p| p.links.len()).sum::<usize>(), 1);
+        assert!(g.keep_unresolved());
+        g.add(
+            vec![
+                link("https://files.test/new.zip?part=1#other", None),
+                link("https://files.test/new.zip?part=2", None),
+            ],
+            String::new(),
+            |_| false,
+        );
+        g.apply_filter();
+        assert_eq!(g.links.iter().filter(|l| l.known).count(), 2);
+        let picked = g.picked();
+        assert_eq!(picked.len(), 1);
+        assert_eq!(picked[0].links.len(), 1);
+        assert_eq!(
+            picked[0].links[0].0.url,
+            "https://files.test/new.zip?part=2"
+        );
     }
 
     #[test]

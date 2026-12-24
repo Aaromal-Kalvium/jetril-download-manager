@@ -41,6 +41,7 @@ footer{border-top:1px solid var(--line);background:#181b1e;padding:12px 16px}
 p{margin:10px 0 0;color:var(--muted);font-size:12px;text-align:center}
 kbd{background:#282c31;border:1px solid #454a50;border-radius:4px;padding:1px 4px;color:white}
 
-#pager button{padding:1px 6px;font-size:16px}
+#pager button{padding:2px 7px;min-width:26px;font-size:16px}
+#pager button:focus-visible{outline-offset:2px}
 #position{font-variant-numeric:tabular-nums}
 .bar{gap:4px;flex-wrap:wrap}

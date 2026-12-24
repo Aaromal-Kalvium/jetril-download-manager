@@ -11,7 +11,12 @@ const picked = new Set();
 let buttonsOnly = false, lastDocument;
 let sending = false;
 let sentBatch = "";
+const maxMessageBytes = 1048576;
+const encoder = new TextEncoder();
+const envelopeBytes = encoder.encode(JSON.stringify({links:[]})).length;
+const oversized = "Over 1 MiB. Filter the list or use Copy links.";
 function classify(item) {
+  item.bytes = encoder.encode(JSON.stringify(item.href)).length;
   const ext = item.name.match(/\.([a-z0-9]{1,7})$/i)?.[1].toLowerCase();
   item.kind = item.magnet ? "Torrents" : /\.(?:7z|zip)\.\d{3}$/i.test(item.name) ? "Archives" :
     Object.keys(types).find(type => types[type].split(" ").includes(ext)) || "Other";
@@ -19,14 +24,17 @@ function classify(item) {
 }
 function marked() { return visible.filter(item => picked.has(item.href)); }
 function update() {
-  const n = marked().length;
+  const selected = marked();
+  const n = selected.length;
+  const bytes = selected.reduce((sum, item) => sum + item.bytes, envelopeBytes + Math.max(0, n - 1));
+  const tooLarge = bytes > maxMessageBytes;
   el("all").disabled = !visible.length;
   el("all").checked = !!n && n === visible.length;
   el("all").indeterminate = n > 0 && n < visible.length;
   el("save").disabled = el("copy").disabled = !n;
-  el("send").disabled = sending || !n || (!!sentBatch && batch() === sentBatch);
+  el("send").disabled = sending || !n || tooLarge || (!!sentBatch && selected.map(i => i.href).join("\r\n") === sentBatch);
   el("send").textContent = sending ? "Sendingâ€¦" : "Send to Jetril";
-  el("status").textContent = message || (n + " selected in this view");
+  el("status").textContent = tooLarge ? oversized : message || (n + (visible.length > pageSize ? " selected across pages" : " selected"));
   if (!error && !message.startsWith("Scan limit")) message = "";
 }
 const pageSize = 100;
@@ -131,8 +139,8 @@ function batch() { return marked().map(i => i.href).join("\r\n"); }
 el("send").onclick = async () => {
   const links = marked().map(item => item.href);
   if (sending || !links.length) return;
-  if (new TextEncoder().encode(JSON.stringify({links})).length > 1048576) {
-    el("status").textContent = "Batch over 1 MiB. Select fewer links or copy them.";
+  if (encoder.encode(JSON.stringify({links})).length > maxMessageBytes) {
+    el("status").textContent = oversized;
     return;
   }
   sending = true;

@@ -7913,8 +7913,6 @@ impl App {
     /// the list already go unticked under "Already in the list" (imported twice, they were
     /// doubled).
     fn show_import(&mut self, found: Vec<crate::transfer::Imported>, source: String) {
-        let known: std::collections::HashSet<String> =
-            self.items.iter().map(|i| i.url.to_string()).collect();
         let (downloads, s) = (&self.downloads, &self.settings);
         let grabber = self.grabber.get_or_insert_with(|| {
             crate::grabber::Grabber::new(
@@ -7924,8 +7922,12 @@ impl App {
                 s.extract_delete,
             )
         });
-        grabber.add(found, source, |u| known.contains(u.as_str()));
-        grabber.existing = known;
+        grabber.existing = self
+            .items
+            .iter()
+            .map(|i| i.url[..url::Position::AfterQuery].to_owned())
+            .collect();
+        grabber.add(found, source, |_| false);
         self.refresh_review_parts();
     }
 

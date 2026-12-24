@@ -3087,7 +3087,7 @@ fn compact_review_footer_fits() {
 impl super::App {
     pub(super) fn check_compact_paste(&mut self, ctx: &egui::Context) {
         crate::theme::interface_fonts(ctx);
-        let links = (0..500)
+        let links = (0..5000)
             .map(|i| format!("https://example.org/{i}/{}.zip", "x".repeat(100)))
             .collect::<Vec<_>>()
             .join("\n");
@@ -3126,7 +3126,7 @@ impl super::App {
                 }
             }
         }
-        assert_eq!(self.dashboard.links.lines().count(), 500);
+        assert_eq!(self.dashboard.links.lines().count(), 5000);
         self.dashboard.adding = false;
     }
 }

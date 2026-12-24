@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Jetril Link Grabber",
   "description": "Send links from a page or highlighted text to Jetril for review, copy them or save a text list.",
-  "version": "1.5.0",
+  "version": "1.5.1",
   "background": {"service_worker": "capture-worker.js"},
   "permissions": [
     "activeTab",

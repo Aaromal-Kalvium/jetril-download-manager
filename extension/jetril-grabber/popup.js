@@ -14,7 +14,7 @@ let sentBatch = "";
 const maxMessageBytes = 1048576;
 const encoder = new TextEncoder();
 const envelopeBytes = encoder.encode(JSON.stringify({links:[]})).length;
-const oversized = "Over 1 MiB. Filter the list or use Copy links.";
+const oversized = "Over 1 MiB. Send in parts or narrow your selection.";
 function classify(item) {
   item.bytes = encoder.encode(JSON.stringify(item.href)).length;
   const ext = item.name.match(/\.([a-z0-9]{1,7})$/i)?.[1].toLowerCase();
@@ -32,9 +32,13 @@ function update() {
   el("all").checked = !!n && n === visible.length;
   el("all").indeterminate = n > 0 && n < visible.length;
   el("save").disabled = el("copy").disabled = !n;
-  el("send").disabled = sending || !n || tooLarge || (!!sentBatch && selected.map(i => i.href).join("\r\n") === sentBatch);
+  const sent = !!sentBatch && selected.map(i => i.href).join("\r\n") === sentBatch;
+  el("send").hidden = tooLarge;
+  el("send").disabled = sending || !n || tooLarge || sent;
+  el("split").hidden = !tooLarge;
+  el("split").disabled = sending || !tooLarge || !lastDocument || sent;
   el("send").textContent = sending ? "Sendingâ€¦" : "Send to Jetril";
-  el("status").textContent = tooLarge ? oversized : message || (n + (visible.length > pageSize ? " selected across pages" : " selected"));
+  el("status").textContent = sent ? "Already sent for review." : tooLarge ? oversized : message || (n + (visible.length > pageSize ? " selected across pages" : " selected"));
   if (!error && !message.startsWith("Scan limit")) message = "";
 }
 const pageSize = 100;
@@ -106,6 +110,10 @@ async function scan() {
     items.forEach(classify);
     const samePage = !!documentId && documentId === lastDocument;
     lastDocument = documentId;
+    if (!samePage) {
+      sentBatch = "";
+      void latestDelivery(documentId);
+    }
     el("kind").querySelector('[value="new"]').disabled = !samePage;
     for (const item of items) item.fresh = samePage && !previous.has(item.href);
     buttonsOnly = samePage && buttonsOnly;
@@ -167,6 +175,59 @@ el("send").onclick = async () => {
     update();
     el("status").textContent = note;
   }
+};
+function deliveryNote(job) {
+  if (job.status === "accepted") return "Sent " + job.confirmed + " to Jetril for review.";
+  if (job.status === "busy") return "Another batch is being sent. Try again when it finishes.";
+  const counts = job.confirmed + " of " + job.total + " confirmed. ";
+  switch (job.status) {
+    case "sending": return counts + "Sending the remaining links…";
+    case "offline": return counts + "Open Jetril, then send the remaining selection.";
+    case "upgrade": return counts + "Install the latest Jetril helper.";
+    case "invalid":
+    case "rejected": return counts + "Check the remaining links or use Copy links.";
+    default: return counts + "Check Jetril before retrying. The last part may have arrived.";
+  }
+}
+
+async function latestDelivery(doc) {
+  if (!doc || sending || lastDocument !== doc) return;
+  try {
+    const job = await chrome.runtime.sendMessage({action:"bulkStatus",document:doc});
+    if (!job || sending || lastDocument !== doc) return;
+    el("status").textContent = deliveryNote(job);
+    if (job.status === "sending") setTimeout(() => latestDelivery(doc), 500);
+  } catch { /* The extension may have been updated while the popup was open. */ }
+}
+
+el("split").onclick = async () => {
+  const links = marked().map(item => item.href);
+  if (sending || !links.length || !lastDocument || el("split").disabled || el("split").hidden) return;
+  sending = true;
+  const main = document.querySelector("main");
+  main.inert = true;
+  el("refresh").disabled = true;
+  update();
+  el("status").textContent = "Sending in parts for review…";
+  let job = {status:"uncertain",confirmed:0,total:links.length};
+  try {
+    const reply = await chrome.runtime.sendMessage({action:"bulkReview",document:lastDocument,links});
+    if (Number.isInteger(reply?.confirmed) && reply.confirmed >= 0 && reply.confirmed <= links.length) {
+      job = {...reply,total:links.length};
+    }
+  } catch { /* Never replay an unacknowledged part. */ }
+  finally {
+    sending = false;
+    main.inert = false;
+    el("refresh").disabled = false;
+  }
+  if (job.status === "accepted") {
+    sentBatch = links.join("\r\n");
+  } else if (job.confirmed) {
+    for (const url of links.slice(0, job.confirmed)) picked.delete(url);
+  }
+  showPage(offset);
+  el("status").textContent = deliveryNote(job);
 };
 el("copy").onclick = async () => {
   try {

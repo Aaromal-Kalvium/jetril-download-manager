@@ -1,4 +1,6 @@
 use super::*;
+#[path = "jetril_intake.rs"]
+mod intake;
 #[path = "jetril_packages.rs"]
 mod packages;
 #[path = "jetril_probe.rs"]
@@ -148,7 +150,8 @@ fn dashboard_bulk_actions() {
     };
     d.paste_links("https://example.org/a\r\nhttps://example.org/b");
     assert!(d.adding);
-    assert_eq!(batch_lines(&d.links).0.len(), 3);
+    d.plan.refresh(&d.links);
+    assert_eq!(d.plan.files, 3);
     d.marked.extend([1, 2, 3]);
     d.restrict_marks(&[2, 4].into_iter().collect());
     assert_eq!(d.marked.iter().copied().collect::<Vec<_>>(), vec![2]);
@@ -189,7 +192,7 @@ fn add_layout(ui: &mut Ui, size: egui::Vec2, body: impl FnOnce(&mut Ui) -> bool)
     .inner
 }
 
-fn link_editor(ui: &mut egui::Ui, links: &mut String, height: f32) {
+fn link_editor(ui: &mut egui::Ui, links: &mut String, height: f32) -> bool {
     ScrollArea::vertical()
         .id_salt("paste-links")
         .max_height(height)
@@ -199,42 +202,10 @@ fn link_editor(ui: &mut egui::Ui, links: &mut String, height: f32) {
                 egui::TextEdit::multiline(links)
                     .desired_width(f32::INFINITY)
                     .desired_rows(3),
-            );
-        });
-}
-
-fn batch_lines(input: &str) -> (Vec<&str>, usize, Option<usize>) {
-    let mut seen = std::collections::HashSet::new();
-    let mut links = Vec::new();
-    let mut repeated = 0;
-    let mut joined = None;
-    for (i, line) in input.lines().enumerate() {
-        let s = line.trim();
-        if s.is_empty() {
-            continue;
-        }
-        // Embedded URLs in query parameters can be legitimate.
-        if let Some((_, tail)) = s.split_once("://") {
-            let head = tail.split('?').next().unwrap_or(tail);
-            if head
-                .as_bytes()
-                .windows(7)
-                .any(|w| w.eq_ignore_ascii_case(b"http://"))
-                || head
-                    .as_bytes()
-                    .windows(8)
-                    .any(|w| w.eq_ignore_ascii_case(b"https://"))
-            {
-                joined.get_or_insert(i + 1);
-            }
-        }
-        if seen.insert(s) {
-            links.push(s);
-        } else {
-            repeated += 1;
-        }
-    }
-    (links, repeated, joined)
+            )
+            .changed()
+        })
+        .inner
 }
 
 // Keep standalone URLs byte-for-byte. Offer extraction only for pasted mixed text.
@@ -284,14 +255,18 @@ fn listing_inputs(input: &str) -> Option<Vec<url::Url>> {
             return None;
         }
         let page = url::Url::parse(line).ok()?;
-        if page.scheme() != "https" || !page.username().is_empty() || page.password().is_some() {
+        if intake::joined(line)
+            || page.scheme() != "https"
+            || !page.username().is_empty()
+            || page.password().is_some()
+        {
             return None;
         }
         if !pages.contains(&page) {
             pages.push(page);
         }
     }
-    (!pages.is_empty() && batch_lines(input).2.is_none()).then_some(pages)
+    (!pages.is_empty()).then_some(pages)
 }
 
 #[derive(Default)]
@@ -378,10 +353,12 @@ fn mixed_listings_preserve_unresolved_and_deduplicate() {
 
 #[test]
 fn bulk_paste_review() {
-    let (links, repeats, joined) = batch_lines(
+    let mut plan = intake::Plan::default();
+    plan.refresh(
         "https://a.org/?to=https://b.org\nhttps://a.org/#file.rarhttps://b.org\nhttps://a.org/?to=https://b.org",
     );
-    assert_eq!((links.len(), repeats, joined), (2, 1, Some(2)));
+    assert_eq!((plan.files, plan.repeats, plan.joined), (1, 1, 1));
+    assert_eq!(plan.problem_lines, "2");
 }
 
 #[test]
@@ -470,6 +447,8 @@ pub(super) struct Dashboard {
     pub bytes: std::collections::HashMap<u64, Counts>,
     filter: usize,
     adding: bool,
+    plan: intake::Plan,
+    before_edit: Option<String>,
     collecting: Option<PageCollection>,
     page_note: String,
     nested: bool,
@@ -490,7 +469,7 @@ impl Dashboard {
         } else {
             match collection.results.try_recv() {
                 Ok(Ok((files, unchanged))) => {
-                    self.links = files.join("\n");
+                    self.replace_draft(files.join("\n"));
                     self.page_note = format!(
                         "{} unique links. {unchanged} original URLs kept for verification. Review to check availability.",
                         files.len()
@@ -558,8 +537,13 @@ impl Dashboard {
         true
     }
 
+    fn replace_draft(&mut self, replacement: String) {
+        self.before_edit = Some(std::mem::replace(&mut self.links, replacement));
+    }
+
     fn paste_links(&mut self, text: &str) {
         if !text.trim().is_empty() {
+            self.before_edit = None;
             if !self.links.is_empty() && !self.links.ends_with('\n') {
                 self.links.push('\n');
             }
@@ -1619,7 +1603,12 @@ impl App {
                     });
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add(primary("+   Add download")).clicked() {
+                let add_label = if self.dashboard.links.trim().is_empty() {
+                    "+   Add download"
+                } else {
+                    "Resume draft"
+                };
+                if ui.add(primary(add_label)).clicked() {
                     self.dashboard.adding = true;
                 }
                 if !wide && ui.button("Settings").clicked() {
@@ -2441,6 +2430,7 @@ impl App {
         }
         if self.dashboard.adding {
             let mut accept = false;
+            let mut partial = false;
             let mut cancel = false;
             let modal = egui::Modal::new(egui::Id::unique("jetril-add"))
                 .frame(card(false))
@@ -2450,25 +2440,57 @@ impl App {
                     let (review, dismiss) = add_layout(ui, area.size(), |ui| {
                     self.dashboard.poll_collection(&ctx);
                     minor(ui,"Paste URLs or magnet links, one per line.");
-                    link_editor(
+                    if self.dashboard.plan.editor(
                         ui,
                         &mut self.dashboard.links,
-                        (area.height() - 360.0).clamp(96.0, 200.0),
-                    );
-                    let (unique, repeated, joined) = batch_lines(&self.dashboard.links);
-                    ui.label(format!(
-                        "Unique links  {}    ·    Repeats skipped  {}",
-                        unique.len(),
-                        repeated
-                    ));
-                    if let Some(n) = joined {
-                        ui.colored_label(
-                            tone(0xffcd71,0x884800),
-                            format!("Line {n} may contain joined links. Put each on its own line."),
-                        );
+                        (area.height() - 390.0).clamp(96.0, 200.0),
+                    ) {
+                        self.dashboard.before_edit = None;
+                        self.dashboard.page_note.clear();
+                    }
+                    self.dashboard.plan.refresh(&self.dashboard.links);
+                    let plan=&self.dashboard.plan;
+                    let (files, magnets, repeated, problems, joined, extractable) = (plan.files,plan.magnets,plan.repeats,plan.invalid+plan.joined,plan.joined,plan.extractable);
+                    ui.label(format!("{} unique links    |    {repeated} repeats skipped", files+magnets));
+                    if problems>0{
+                        ui.colored_label(tone(0xffcd71,0x884800),format!("Check {problems} lines ({})",plan.problem_lines));
+                    }
+                    if self.dashboard.collecting.is_none() {
+                        ui.horizontal_wrapped(|ui|{
+                            if joined>0 && ui.button(format!("Split joined lines ({joined})")).on_hover_text("Insert line breaks before extra addresses. Check the result before continuing.").clicked(){
+                                let split=self.dashboard.plan.repair(&self.dashboard.links);
+                                self.dashboard.replace_draft(split);
+                                self.dashboard.page_note="Check the separated links before continuing.".into();
+                            }
+                            if extractable>0 && ui.button(format!("Extract {extractable} links from text")).on_hover_text("Replace the text with detected web and magnet links. You can undo this edit.").clicked(){
+                                let extracted=text_links(&self.dashboard.links).join("\n");
+                                self.dashboard.replace_draft(extracted);
+                                self.dashboard.page_note="Check the extracted links before continuing.".into();
+                            }
+                            if self.dashboard.before_edit.is_some() && ui.button("Undo edit").clicked()
+                                && let Some(original)=self.dashboard.before_edit.take(){
+                                self.dashboard.links=original;
+                                self.dashboard.page_note.clear();
+                            }
+                            if problems>0 && files>0 && ui.button(format!("Review {files} file links")).on_hover_text("Keep problem lines and magnet links in Add download. Nothing starts automatically.").clicked(){
+                                partial=true;
+                            }
+                        });
+                        if problems>0 && files>0{
+                            minor(ui,"Problem lines and magnets stay in your draft.");
+                        }
                     }
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("Sources").strong());
+                        #[cfg(windows)]
+                        if self.dashboard.collecting.is_none()
+                            && intake::draft_controls(ui, &mut self.dashboard.links, &mut self.dashboard.page_note)
+                        {
+                            self.dashboard.before_edit = None;
+                        }
+                        if !self.dashboard.links.is_empty() && self.dashboard.collecting.is_none() && ui.button("Clear").clicked() {
+                            self.dashboard.replace_draft(String::new());
+                            self.dashboard.page_note.clear();
+                        }
                         if ui.button("Open torrent file").clicked() {
                             command = Some((Cmd::OpenTorrentFile, None));
                             cancel = true;
@@ -2516,44 +2538,32 @@ impl App {
                     } else {
                         ui.label("System routing");
                     }
-                    let valid = !self.dashboard.links.trim().is_empty() && self
-                        .dashboard
-                        .links
-                        .lines()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .all(|s| {
-                            !s.contains(char::is_whitespace) && (url::Url::parse(s).is_ok_and(|u| mdm_engine::supported(&u))
-                                || mdm_torrent::Source::magnet(s).is_some())
-                        });
-                    if !valid && !self.dashboard.links.trim().is_empty() {
-                        ui.colored_label(crate::theme::colors().error, "Check the link on each line.");
-                    }
-                    if !valid && self.dashboard.collecting.is_none() && self.dashboard.links.len()<=4_000_000 {
-                        let extracted=text_links(&self.dashboard.links);
-                        if !extracted.is_empty() && ui.button(format!("Extract {} links from text",extracted.len())).on_hover_text("Replace the text with the web and magnet links found in it. Review before starting.").clicked(){
-                            self.dashboard.links=extracted.join("\n");
-                            self.dashboard.page_note="Extracted links. Check the list before continuing.".into();
-                        }
-                    }
-                    self.dashboard.collecting.is_none() && valid && !self.dashboard.links.trim().is_empty()
+                    self.dashboard.plan.refresh(&self.dashboard.links);
+                    self.dashboard.collecting.is_none() && self.dashboard.plan.ready()
                     });
                     accept = review;
                     cancel |= dismiss;
                 });
-            if accept || cancel || modal.should_close() {
+            if accept || partial || cancel || modal.should_close() {
                 self.dashboard.collecting = None;
                 self.dashboard.page_note.clear();
             }
-            if accept {
-                let links = batch_lines(&self.dashboard.links)
-                    .0
-                    .into_iter()
-                    .map(String::from)
-                    .collect();
-                self.dashboard.links.clear();
+            if accept || partial {
+                let links = self.dashboard.plan.take(&mut self.dashboard.links, partial);
+                self.dashboard.before_edit = None;
                 self.dashboard.adding = false;
-                self.dropped(links, &ctx);
+                if partial {
+                    let found = links
+                        .into_iter()
+                        .map(|url| crate::transfer::Imported {
+                            url,
+                            ..Default::default()
+                        })
+                        .collect();
+                    self.show_import(found, "File links from draft".into());
+                } else {
+                    self.dropped(links, &ctx);
+                }
             } else if cancel || modal.should_close() {
                 self.dashboard.adding = false;
             }

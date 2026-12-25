@@ -1,6 +1,9 @@
 """Package a clean checkout after the locked x64 release build. Requires Python 3.11+ and NSIS 3."""
 import argparse
 import hashlib
+import json
+import mmap
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -24,6 +27,18 @@ def main():
     version = (root / "tools/preview-version.txt").read_text().strip()
     if not version.isdecimal():
         parser.error("Invalid preview number")
+    # Catch accidentally packaging a cached executable from another commit.
+    # This checks build markers only. It does not authenticate the binary.
+    with args.exe.open("rb") as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as image:
+        if image.find(git("rev-parse", "--short", "HEAD").encode("ascii")) < 0:
+            parser.error("Rebuild the desktop executable from the current commit")
+        if image.find(f" Preview {version}\0".encode("utf-16-le")) < 0:
+            parser.error("Windows product version is missing or does not match the preview")
+    extension = "extension/jetril-grabber"
+    manifest = json.loads((root / extension / "manifest.json").read_text(encoding="utf-8"))
+    ext_version = manifest["version"]
+    if not re.fullmatch(r"[0-9]+(?:[.][0-9]+){1,3}", ext_version):
+        parser.error("Invalid extension version")
     out = args.destination.resolve()
     out.mkdir(parents=True, exist_ok=False)
     prefix = f"Jetril-Preview-{version}"
@@ -57,6 +72,11 @@ def main():
     subprocess.run([args.compiler, "/V2", f"/DPREVIEW={version}", f"/DOUTDIR={out}",
                     str(root / "tools/jetril-setup.nsi")], check=True)
     git("archive", "--format=zip", f"--prefix={prefix}/", f"--output={out / (prefix + '-Source.zip')}", "HEAD")
+    extension_zip = out / f"Jetril-Link-Grabber-{ext_version}.zip"
+    git("archive", "--format=zip", f"--output={extension_zip}", f"HEAD:{extension}")
+    with zipfile.ZipFile(extension_zip) as package:
+        if package.testzip() or json.loads(package.read("manifest.json")) != manifest:
+            raise ValueError("Packaged extension does not match the checkout")
     with (out / "SHA256SUMS.txt").open("w", encoding="ascii", newline="\n") as checksums:
         for path in sorted(out.glob("Jetril-*")):
             with path.open("rb") as stream:

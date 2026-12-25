@@ -1,12 +1,19 @@
-# Jetril for Windows - Preview 31 development
+# Jetril for Windows - Preview 32 development
 
 Jetril is an independent fork of [Mister Download Manager](https://github.com/anefzaoui/misterdownloadmanager). It can split a supported file across Wi-Fi, Ethernet and USB tethering. One connection is enough for ordinary downloads. The server must support byte ranges for bonding, and combining connections can be slower on some networks.
 
-**Modified 24 December 2026.** This source snapshot packages the 0.5.2-based Jetril changes, including the Windows dashboard, multi-adapter range scheduling, adapter budgets, persistent transfer graphs, Link Grabber recovery, page import and a local signed update flow. See [Changes and licensing](NOTICE.md). Original credits and warranty notices remain in place.
+**Modified 25 December 2026.** This source snapshot packages the 0.5.2-based Jetril changes, including the Windows dashboard, multi-adapter range scheduling, adapter budgets, persistent transfer graphs, Link Grabber recovery, page import and a local signed update flow. See [Changes and licensing](NOTICE.md). Original credits and warranty notices remain in place.
 
-## Preview 31 large batches
+## Preview 32 batch recovery
 
-For Chrome or Edge integration, use the Windows installer and load the extracted **Jetril Link Grabber 1.5.1** folder. The portable ZIP does not register a browser helper. See the [extension instructions](extension/jetril-grabber/README.md) and [local test results](docs/preview31-batches.md).
+- **Add download** flags suspect lines. Above 64 KiB, use **Problem lines only** to isolate errors or **Edit full text** to edit the whole batch. Review the valid file links first, then return to **Resume draft** for the remaining text and magnets. Check link boundaries before accepting **Split joined lines** or **Extract links**. Use **Undo edit** immediately to restore the original text.
+- Choose **Save draft** to protect up to 4 MB of editor text with your Windows account. This includes any private text you pasted. Use **Open draft** from an empty editor to restore it. Unsaved editor text is temporary.
+- Link Grabber reviews remember which files need sign-in, a fresh link or another manual retry. Preview 32 reads earlier reviews. Reviews containing held links use a newer format that older builds cannot reopen.
+- **Send in parts** transfers large browser selections for review. Check the confirmed count before retrying if a send stops.
+
+## Large batches
+
+For Chrome or Edge integration, use the Windows installer and load the extracted **Jetril Link Grabber 1.6.0** folder. The portable ZIP does not register a browser helper. See the [extension instructions](extension/jetril-grabber/README.md) and [local test results](docs/preview31-batches.md).
 
 Link Grabber groups imported links by package and shows 100 results per page in the extension. **Select filtered** applies across pages. Browser batches are limited to 5,000 links and 1 MiB per message.
 
@@ -20,7 +27,7 @@ This branch brings the desktop, browser extension, recovery and connection work 
 
 Use **Open page** to complete verification yourself. **Retry site** rechecks blocked links with the same protocol, host and port. It skips ready, known and busy rows. Browser cookies stay in the browser.
 
-For new direct addresses, open Link Grabber 1.5.1 and choose **File buttons**. Use **Scan again** and the **New links** filter for content loaded while the popup stays open. Copy checked links, then choose **Paste matching links** in Jetril. Review and select the verified files before starting. Ambiguous names need individual review.
+For new direct addresses, open Link Grabber 1.6.0 and choose **File buttons**. Use **Scan again** and the **New links** filter for content loaded while the popup stays open. Copy checked links, then choose **Paste matching links** in Jetril. Review and select the verified files before starting. Ambiguous names need individual review.
 
 ## Preview 28 connection controls
 
@@ -79,13 +86,13 @@ Open **Package settings** to rename a group, set High, Normal or Low priority, a
 
 Choose an existing folder before any part starts. Jetril rejects conflicting names and keeps the original package intact. Changes apply to the entire package even if search hides some files.
 
-## Published Windows build (Preview 20)
+## Published Windows prerelease (Preview 31)
 
-The downloads below predate the Preview 21 package editor and saved manual pauses.
+The public prerelease includes Link Grabber 1.5.1. The Preview 32 features above are in development.
 
-[Windows x64 Setup](https://github.com/Aaromal-Kalvium/jetril-download-manager/releases/download/preview-20/Jetril-Preview-20-Windows-x64-Setup.exe) | [Portable ZIP](https://github.com/Aaromal-Kalvium/jetril-download-manager/releases/download/preview-20/Jetril-Preview-20-Windows-x64-Portable.zip) | [Source and checksums](https://github.com/Aaromal-Kalvium/jetril-download-manager/releases/tag/preview-20)
+[Windows x64 Setup](https://github.com/Aaromal-Kalvium/jetril-download-manager/releases/download/preview-31/Jetril-Preview-31-Windows-x64-Setup.exe) | [Portable ZIP](https://github.com/Aaromal-Kalvium/jetril-download-manager/releases/download/preview-31/Jetril-Preview-31-Windows-x64-Portable.zip) | [Source and checksums](https://github.com/Aaromal-Kalvium/jetril-download-manager/releases/tag/preview-31)
 
-Preview 20 is a test build without a publicly trusted Windows signature. Read the [open dependency findings](VULNERABILITIES.md) and verify SHA256SUMS.txt before use. Setup installs for the current user. For portable use, extract the entire ZIP to a writable folder and keep data beside Jetril.exe. Keep a backup of existing profiles before upgrading. Previous batch reviews can be imported. Older versions cannot read reviews saved in this preview.
+Preview 31 is a test build without a publicly trusted Windows signature. Read the [open dependency findings](VULNERABILITIES.md) and verify SHA256SUMS.txt before use. Setup installs for the current user. For portable use, extract the entire ZIP to a writable folder and keep data beside Jetril.exe. Keep a backup of existing profiles before upgrading. Back up newer saved reviews before returning to an earlier version.
 
 ## Review a batch
 
@@ -95,7 +102,7 @@ Choose **Review and choose folder**. With link checks enabled, only selected rea
 
 ## Browser extension
 
-[Link Grabber 1.3](extension/jetril-grabber/README.md) adds **Send to Jetril** with the Windows installer. Portable builds and [Link Grabber 1.0.1 for Preview 14](https://github.com/Aaromal-Kalvium/jetril-download-manager/releases/tag/link-grabber-v1.0.1) support clipboard import with **Ctrl+V**.
+[Link Grabber](extension/jetril-grabber/README.md) adds **Send to Jetril** with the Windows installer. Portable builds and [Link Grabber 1.0.1 for Preview 14](https://github.com/Aaromal-Kalvium/jetril-download-manager/releases/tag/link-grabber-v1.0.1) support clipboard import with **Ctrl+V**.
 
 ## Help build Jetril
 
@@ -142,4 +149,4 @@ cargo build --locked --release -p mdm-app -p mdm-ipc
 python tools/package-jetril.py target/release/misterdownloadmanager.exe ../Jetril-output
 ~~~
 
-The packaging script uses Git to archive the exact checkout. For a source ZIP without Git history, build the executable with Cargo or check out the release tag to reproduce packaging. Run the installer smoke test in a disposable account and verify the portable profile before distribution.
+The packaging script checks the desktop build markers against the current commit and preview number. It creates the installer, portable ZIP, source ZIP, extension ZIP and SHA256SUMS.txt together. For a source ZIP without Git history, build the executable with Cargo or check out the release tag to reproduce packaging. Run the installer smoke test in a disposable account and verify the portable profile before distribution.

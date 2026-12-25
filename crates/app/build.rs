@@ -24,12 +24,15 @@ fn main() {
     #[cfg(windows)]
     if windows {
         println!("cargo:rerun-if-changed=assets/icons/app/jetril.ico");
+        println!("cargo:rerun-if-changed=../../tools/preview-version.txt");
+        let preview = include_str!("../../tools/preview-version.txt").trim();
+        let version = format!("{} Preview {preview}", env!("CARGO_PKG_VERSION"));
         let mut res = winresource::WindowsResource::new();
         res.set_icon("assets/icons/app/jetril.ico")
             .set("ProductName", "Jetril")
             .set("FileDescription", "Jetril Download Manager")
             .set("CompanyName", "Jetril contributors")
-            .set("ProductVersion", "0.5.2 Preview 31")
+            .set("ProductVersion", &version)
             .set(
                 "LegalCopyright",
                 "Copyright (C) 2026 Ahmed Nefzaoui. GPL-3.0-or-later.",

@@ -211,6 +211,94 @@ with sync_playwright() as p, tempfile.TemporaryDirectory() as temp:
         assert popup.evaluate('window.sent.at(-1).data.links') == [
             'https://fixture.test/batch4999.zip?q=' + 'x'*225]
         print('PASS oversized selection warning and exact filtered send')
+        # Exact wire limit, one additional byte and unsafe input.
+        assert worker.evaluate("""() => {
+            const links = Array.from({length:65}, (_,n) => "https://fixture.test/"+n+"/"+"a".repeat(16000));
+            const n = 1048576 - JSON.stringify({links}).length;
+            for (let i = 0; i < n; i++) links[i % links.length] += "b";
+            if (splitSelection(links)?.length !== 1) return false;
+            links[64] += "c";
+            const parts = splitSelection(links);
+            return parts?.length === 2 && parts.flat().join(" ") === links.join(" ")
+                && ["file:///a","https://user@example.com/","https://example.org/a b",
+                    "https://example.org/"+"a".repeat(16384)].every(x => !splitSelection([x]))
+                && !splitSelection(Array(5001).fill("https://fixture.test/a"));
+        }""")
+        print('PASS exact 1 MiB boundary, overflow and unsafe message rejection')
+        # Verify native frame sizes and that partial delivery never replays a
+        # confirmed part. The helper and page run only in this temporary profile.
+        page.evaluate("""() => {
+            for (const a of document.links) a.search = 'q=' + 'x'.repeat(460);
+        }""")
+        popup.click('#refresh')
+        expect(popup.locator('#count')).to_have_text('5000 of 5000 links')
+        popup.check('#all')
+        expect(popup.locator('#split')).to_be_enabled()
+        assert popup.evaluate("document.body.scrollWidth <= 410 && document.querySelector('footer').getBoundingClientRect().bottom <= 500")
+        worker.evaluate("""() => {
+            globalThis.parts = [];
+            chrome.runtime.sendNativeMessage = async (host, data) => {
+                const bytes = new TextEncoder().encode(JSON.stringify(data)).length;
+                const names = data.links.map(url => new URL(url).pathname);
+                globalThis.parts.push({host,bytes,names});
+                return {status:globalThis.parts.length === 2 ? 'offline' : 'accepted'};
+            };
+        }""")
+        popup.click('#split')
+        expect(popup.locator('#status')).to_contain_text('confirmed.',timeout=12000)
+        parts = worker.evaluate('globalThis.parts')
+        assert len(parts) == 2
+        assert all(0 < x['bytes'] <= 1048576 and x['host'] == host['name'] for x in parts)
+        accepted = len(parts[0]['names'])
+        assert 0 < accepted < 5000
+        expect(popup.locator('.row input').first).not_to_be_checked()
+        expect(popup.locator('#split')).to_be_enabled()
+        popup.click('#split')
+        expect(popup.locator('#status')).to_have_text(f'Sent {5000-accepted} to Jetril for review.',timeout=12000)
+        parts = worker.evaluate('globalThis.parts')
+        assert parts[2]['names'] == parts[1]['names']
+        delivered = [name for part in [parts[0], *parts[2:]] for name in part['names']]
+        assert delivered == [f'/batch{i}.zip' for i in range(5000)]
+        assert all(x['bytes'] <= 1048576 for x in parts)
+        expect(popup.locator('#split')).to_be_disabled()
+        print('PASS multipart size, partial failure, confirmed selections and ordered resume')
+        popup.check('#all')
+        worker.evaluate("""() => {
+            globalThis.attempts = 0;
+            chrome.runtime.sendNativeMessage = async () => {
+                globalThis.attempts++;
+                throw new Error("lost reply");
+            };
+        }""")
+        popup.click('#split')
+        expect(popup.locator('#status')).to_contain_text('Check Jetril before retrying')
+        assert worker.evaluate('globalThis.attempts') == 1
+        expect(popup.locator('#all')).to_be_checked()
+        print('PASS unknown delivery stops without replay')
+        # Losing the extension popup on app launch must not cancel the worker.
+        popup.check('#all')
+        worker.evaluate("""() => {
+            globalThis.completed = 0;
+            chrome.runtime.sendNativeMessage = async (_,data) => {
+                await new Promise(resolve => setTimeout(resolve,300));
+                globalThis.completed += data.links.length;
+                return {status:'accepted'};
+            };
+        }""")
+        popup.click('#split')
+        popup.close()
+        import time
+        for _ in range(80):
+            if worker.evaluate('globalThis.completed') == 5000:
+                break
+            time.sleep(.1)
+        assert worker.evaluate('globalThis.completed') == 5000
+        popup = ctx.new_page()
+        popup.add_init_script("""const queryTabs = chrome.tabs.query.bind(chrome.tabs);
+            chrome.tabs.query = () => queryTabs({url:'https://fixture.test/*'});""")
+        popup.goto(worker.url.replace('test.js','popup.html'))
+        expect(popup.locator('#status')).to_have_text('Sent 5000 to Jetril for review.')
+        print('PASS background delivery after popup closes and receipt on reopen')
         page.goto('about:blank')
         popup.click('#refresh')
         expect(popup.locator('#status')).to_have_text('Page unavailable')

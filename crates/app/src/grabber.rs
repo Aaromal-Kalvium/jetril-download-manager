@@ -49,6 +49,46 @@ pub enum LinkState {
     Failed(String),
 }
 
+// A restored review must never claim that a URL is still online or replay a
+// failed request without the user's action. Do not persist raw server errors.
+#[derive(serde::Serialize, serde::Deserialize)]
+enum Hold {
+    Offline(u16),
+    NeedsLogin,
+    Expired,
+    Verify,
+    Page,
+    Busy,
+    Failed,
+}
+
+impl Hold {
+    fn from_state(state: &LinkState) -> Option<Self> {
+        Some(match state {
+            LinkState::Online | LinkState::Checking | LinkState::Unchecked => return None,
+            LinkState::Offline(code) => Self::Offline(*code),
+            LinkState::NeedsLogin => Self::NeedsLogin,
+            LinkState::Expired => Self::Expired,
+            LinkState::Verify => Self::Verify,
+            LinkState::Page => Self::Page,
+            LinkState::Busy => Self::Busy,
+            LinkState::Failed(_) => Self::Failed,
+        })
+    }
+
+    fn restore(self) -> LinkState {
+        match self {
+            Self::Offline(code) => LinkState::Offline(code),
+            Self::NeedsLogin => LinkState::NeedsLogin,
+            Self::Expired => LinkState::Expired,
+            Self::Verify => LinkState::Verify,
+            Self::Page => LinkState::Page,
+            Self::Busy => LinkState::Busy,
+            Self::Failed => LinkState::Failed("Previous check failed. Retry when ready.".into()),
+        }
+    }
+}
+
 /// Which package a link goes in: a split archive's volumes together, else the links of one page,
 /// else "Various files".
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -605,7 +645,7 @@ impl Grabber {
             }
         };
         let tmp = path.with_extension(format!("{stamp}.tmp"));
-        Self::write_review(&tmp, &data)?;
+        Self::write_protected(&tmp, &data)?;
         if let Err(e) = std::fs::rename(&tmp, &path) {
             let _ = std::fs::remove_file(tmp);
             return Err(e.to_string());
@@ -633,48 +673,76 @@ impl Grabber {
         {
             return Err("Save requires non-private HTTP(S) links.".into());
         }
-        // Keep the existing on-disk tuple format without a temporary row vector.
-        struct Rows<'a>(&'a [Link]);
+        // Retain the v1 layout when every link can be checked normally.
+        // V2 carries just the failure category, never the response text.
+        struct Rows<'a>(&'a [Link], bool);
         impl serde::Serialize for Rows<'_> {
             fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-                serializer.collect_seq(
-                    self.0
-                        .iter()
-                        .map(|l| (l.url.as_str(), l.pkg, &l.name, l.on)),
-                )
+                if self.1 {
+                    serializer.collect_seq(self.0.iter().map(|l| {
+                        (
+                            l.url.as_str(),
+                            l.pkg,
+                            &l.name,
+                            l.on,
+                            Hold::from_state(&l.state),
+                        )
+                    }))
+                } else {
+                    serializer.collect_seq(
+                        self.0
+                            .iter()
+                            .map(|l| (l.url.as_str(), l.pkg, &l.name, l.on)),
+                    )
+                }
             }
         }
-        let rows = Rows(&self.links);
+        let held = self.links.iter().any(unsuccessful);
+        let version = if held {
+            "Jetril review 2"
+        } else {
+            "Jetril review 1"
+        };
         let data = serde_json::to_string(&(
-            ("Jetril review 1", &self.packages, rows, self.hide_pages),
+            (
+                version,
+                &self.packages,
+                Rows(&self.links, held),
+                self.hide_pages,
+            ),
             self.totals.iter().collect::<Vec<_>>(),
         ))
         .map_err(|e| e.to_string())?;
         Ok(data)
     }
     fn save_review(&self, path: &std::path::Path) -> Result<(), String> {
-        Self::write_review(path, &self.review_data()?)
+        Self::write_protected(path, &self.review_data()?)
     }
 
-    fn write_review(path: &std::path::Path, data: &str) -> Result<(), String> {
+    pub(crate) fn write_protected(path: &std::path::Path, data: &str) -> Result<(), String> {
         use std::io::Write;
         let sealed = crate::settings::sealed::seal(data);
         if !sealed.starts_with("dpapi:")
             || sealed.len() > 32 * 1024 * 1024
             || crate::settings::sealed::open(&sealed) != data
         {
-            return Err("Cannot encrypt review or batch too large.".into());
+            return Err(
+                "Unable to encrypt the file. Check the batch size and your Windows account.".into(),
+            );
         }
         let mut f = std::fs::File::create_new(path)
             .map_err(|_| "Choose a new filename in a writable folder.")?;
-        f.write_all(sealed.as_bytes())
-            .and_then(|_| f.sync_all())
-            .map_err(|e| e.to_string())
+        if let Err(e) = f.write_all(sealed.as_bytes()).and_then(|_| f.sync_all()) {
+            drop(f);
+            let _ = std::fs::remove_file(path);
+            return Err(e.to_string());
+        }
+        Ok(())
     }
 
-    fn load_review(&mut self, path: &std::path::Path) -> Result<(), String> {
+    pub(crate) fn read_protected(path: &std::path::Path) -> Result<String, String> {
         use std::io::Read;
-        let invalid = "Invalid review or different Windows account.";
+        let invalid = "Invalid encrypted file or different Windows account.";
         let mut sealed = String::new();
         std::fs::File::open(path)
             .map_err(|e| e.to_string())?
@@ -684,26 +752,32 @@ impl Grabber {
         if !sealed.starts_with("dpapi:") || sealed.len() > 32 * 1024 * 1024 {
             return Err(invalid.into());
         }
-        type Saved = (
-            String,
-            Vec<Package>,
-            Vec<(String, usize, String, bool)>,
-            bool,
-        );
-        let plain = crate::settings::sealed::open(&sealed);
+        let data = crate::settings::sealed::open(&sealed);
+        if data.is_empty() {
+            return Err(invalid.into());
+        }
+        Ok(data)
+    }
+
+    fn load_review(&mut self, path: &std::path::Path) -> Result<(), String> {
+        #[derive(serde::Deserialize)]
+        struct SavedRow(String, usize, String, bool, #[serde(default)] Option<Hold>);
+        type Saved = (String, Vec<Package>, Vec<SavedRow>, bool);
+        let invalid = "Invalid review or different Windows account.";
+        let plain = Self::read_protected(path)?;
         let ((version, mut packages, rows, hide), totals): (Saved, Vec<(ArchiveKey, u32)>) =
             serde_json::from_str(&plain)
                 .or_else(|_| serde_json::from_str::<Saved>(&plain).map(|v| (v, vec![])))
                 .map_err(|_| invalid)?;
         if !matches!(
             version.as_str(),
-            "Jetril review 1" | "RillFetch review 1" | "Fastify review 1"
+            "Jetril review 2" | "Jetril review 1" | "RillFetch review 1" | "Fastify review 1"
         ) || rows.is_empty()
         {
             return Err(invalid.into());
         }
         let mut links = Vec::with_capacity(rows.len());
-        for (address, pkg, name, on) in rows {
+        for SavedRow(address, pkg, name, on, hold) in rows {
             let url = Url::parse(&address).map_err(|_| invalid)?;
             if !safe_web(&url) || pkg >= packages.len() {
                 return Err(invalid.into());
@@ -723,11 +797,16 @@ impl Grabber {
                     ..Default::default()
                 },
                 size: None,
-                state: LinkState::Unchecked,
+                state: hold.map_or(LinkState::Unchecked, Hold::restore),
                 known,
                 check: None,
                 browser_return: None,
             });
+        }
+        // A manual import must detach from any previous autosave. Reloading
+        // this very checkpoint keeps ownership, including redirected profiles.
+        if self.recovery_path.as_deref() != Some(path) {
+            self.recovery_path = None;
         }
         if Self::recovery_dir().as_deref() == path.parent()
             && path
@@ -2679,9 +2758,17 @@ mod tests {
         g.load_review(&path).unwrap();
         assert!(g.links[0].on);
         assert_eq!(g.links.len(), 15);
+        assert_eq!(g.recovery_path.as_ref(), Some(&path));
+        let manual = dir.path().join("manual.freview");
+        std::fs::copy(&path, &manual).unwrap();
+        g.load_review(&manual).unwrap();
+        assert!(g.recovery_path.is_none());
+        assert!(path.exists());
+        g.recovery_path = Some(path.clone());
         g.links.clear();
         g.checkpoint().unwrap();
         assert!(!path.exists());
+        assert!(manual.exists());
     }
     #[test]
     fn mixed_host_parts() {
@@ -2807,6 +2894,57 @@ mod tests {
         );
         assert_eq!(g.gaps(), vec!["demo: part 2–3"]);
     }
+    #[cfg(windows)]
+    #[test]
+    fn saved_failures_wait_for_retry_and_probes_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("holds.freview");
+        let mut g = grabber();
+        g.check_enabled = true;
+        let states = [
+            LinkState::Verify,
+            LinkState::Page,
+            LinkState::Expired,
+            LinkState::NeedsLogin,
+            LinkState::Busy,
+            LinkState::Offline(410),
+            LinkState::Failed("secret response".into()),
+            LinkState::Online,
+            LinkState::Checking,
+        ];
+        let links = (0..states.len())
+            .map(|i| link(&format!("https://files.test/{i}.bin"), None))
+            .collect();
+        g.add(links, String::new(), |_| false);
+        for (l, state) in g.links.iter_mut().zip(&states) {
+            l.state = state.clone();
+        }
+        assert!(!g.review_data().unwrap().contains("secret response"));
+        g.save_review(&path).unwrap();
+        let mut restored = grabber();
+        restored.check_enabled = true;
+        restored.load_review(&path).unwrap();
+        for (l, expected) in restored.links.iter().zip(&states[..6]) {
+            assert_eq!(&l.state, expected);
+        }
+        assert!(matches!(restored.links[6].state, LinkState::Failed(_)));
+        assert!(restored.picked().is_empty());
+        assert_eq!(
+            restored.to_check().iter().map(|v| v.0).collect::<Vec<_>>(),
+            [7, 8]
+        );
+        assert_eq!(restored.retry_site(0), 4);
+        assert_eq!(restored.links[4].state, LinkState::Busy);
+        assert_eq!(restored.links[5].state, LinkState::Offline(410));
+        restored.recheck_unresolved();
+        assert!(
+            restored
+                .links
+                .iter()
+                .all(|l| l.state == LinkState::Unchecked)
+        );
+    }
+
     #[test]
     fn review_restart() {
         let mut g = Grabber::new(PathBuf::new(), vec![], true, false);

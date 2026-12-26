@@ -381,9 +381,11 @@ mod tests {
         let ctx = egui::Context::default();
         for filter in [false, true] {
             plan.problems_only = filter;
-            let output = ctx.run_ui(Default::default(), |ui| {
+            let mut output = ctx.run_ui(Default::default(), |ui| {
                 assert!(!plan.editor(ui, &mut input, 120.));
             });
+            // No renderer consumes the font atlas in this layout-only test.
+            output.textures_delta.clear();
             let labels: Vec<_> = output
                 .shapes
                 .iter()

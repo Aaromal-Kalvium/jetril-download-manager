@@ -153,8 +153,18 @@ fn dashboard_bulk_actions() {
     d.plan.refresh(&d.links);
     assert_eq!(d.plan.files, 3);
     d.marked.extend([1, 2, 3]);
-    d.restrict_marks(&[2, 4].into_iter().collect());
+    d.restrict_marks([2, 4].into_iter());
     assert_eq!(d.marked.iter().copied().collect::<Vec<_>>(), vec![2]);
+    d.marked.clear();
+    d.restrict_marks(std::iter::once_with(|| {
+        panic!("idle frames should skip selection indexing")
+    }));
+    d.removing = (1..=5000).rev().collect();
+    d.restrict_removal((1..=5000).filter(|id| id % 2 == 0));
+    assert_eq!(
+        d.removing,
+        (1..=2500).rev().map(|n| n * 2).collect::<Vec<_>>()
+    );
 }
 
 fn add_layout(ui: &mut Ui, size: egui::Vec2, body: impl FnOnce(&mut Ui) -> bool) -> (bool, bool) {
@@ -428,6 +438,7 @@ fn editing_and_cancel_discard_page_results() {
 pub(super) struct Dashboard {
     pub(super) active_caps:
         std::collections::HashMap<u64, std::collections::HashMap<String, (u64, u8)>>,
+    transfer_layout: TransferLayout,
     compact_inspector: bool,
     graph: Option<u64>,
     pub(super) reservations: std::collections::HashMap<String, Arc<AtomicU64>>,
@@ -551,8 +562,15 @@ impl Dashboard {
         }
         self.adding = true;
     }
-    fn restrict_marks(&mut self, eligible: &std::collections::BTreeSet<u64>) {
-        self.marked.retain(|id| eligible.contains(id));
+    fn restrict_marks(&mut self, visible: impl Iterator<Item = u64>) {
+        if !self.marked.is_empty() {
+            let eligible: std::collections::HashSet<_> = visible.collect();
+            self.marked.retain(|id| eligible.contains(id));
+        }
+    }
+    fn restrict_removal(&mut self, inactive: impl Iterator<Item = u64>) {
+        let eligible: std::collections::HashSet<_> = inactive.collect();
+        self.removing.retain(|id| eligible.contains(id));
     }
 }
 const BLUE: Color32 = Color32::from_rgb(97, 139, 255);
@@ -977,18 +995,143 @@ fn card(selected: bool) -> Frame {
             if selected { accent() } else { rule() },
         ))
 }
+// A transfer's height can change with its progress, errors and focus controls.
+// Keep the measured stride (including spacing) for rows already visited. Use
+// estimates for unvisited rows, then measure them just before they enter view.
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+enum TransferRow {
+    Header(u64),
+    File {
+        id: u64,
+        nested: bool,
+        progress: bool,
+        focused: bool,
+        failed: bool,
+    },
+}
+
+impl TransferRow {
+    fn estimate(self) -> f32 {
+        match self {
+            Self::Header(_) => 135.,
+            Self::File {
+                nested,
+                progress,
+                focused,
+                failed,
+                ..
+            } => {
+                let mut height = 78.;
+                if nested {
+                    height += 25.;
+                }
+                if progress {
+                    height += 17.;
+                }
+                if focused {
+                    height += 40.;
+                }
+                if failed {
+                    height += 48.;
+                }
+                height
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct TransferLayout {
+    width: f32,
+    scale: f32,
+    heights: std::collections::HashMap<TransferRow, f32>,
+}
+
+impl TransferLayout {
+    fn prepare(&mut self, ui: &Ui, count: usize) {
+        let width = ui.available_width();
+        let scale = ui.ctx().pixels_per_point();
+        if self.width != width || self.scale != scale || self.heights.len() > count * 4 + 128 {
+            self.heights.clear();
+            self.width = width;
+            self.scale = scale;
+        }
+    }
+
+    // Each transfer or package uses exactly one push_id scope. Keep the same
+    // automatic IDs for later controls when an earlier scope is skipped.
+    fn begin(&self, ui: &mut Ui, row: TransferRow) -> Option<f32> {
+        let top = ui.cursor().min.y;
+        let height = self
+            .heights
+            .get(&row)
+            .copied()
+            .unwrap_or_else(|| row.estimate());
+        let clip = ui.clip_rect().expand(160.);
+        if top > clip.bottom() || top + height < clip.top() {
+            ui.add_space(height);
+            ui.skip_ahead_auto_ids(1);
+            None
+        } else {
+            Some(top)
+        }
+    }
+
+    fn finish(&mut self, ui: &Ui, row: TransferRow, top: f32) {
+        let height = ui.cursor().min.y - top;
+        if height.is_finite() && height > 0. {
+            self.heights.insert(row, height);
+        }
+    }
+}
+
+#[test]
+fn transfer_layout_limits_work_and_reaches_the_last_of_5000_rows() {
+    let ctx = egui::Context::default();
+    let mut layout = TransferLayout::default();
+    let mut out = ctx.run_ui(Default::default(), |ui| {
+        for target in [0, 2500, 4999] {
+            ui.scope(|ui| {
+                let start = ui.cursor().min.y;
+                let top = start + 135. * target as f32;
+                let clip = egui::Rect::from_min_size(egui::pos2(0., top), egui::vec2(500., 300.));
+                ui.set_clip_rect(clip);
+                layout.prepare(ui, 5000);
+                let mut seen = Vec::new();
+                for id in 0..5000 {
+                    let row = TransferRow::Header(id);
+                    if let Some(y) = layout.begin(ui, row) {
+                        seen.push(id);
+                        ui.push_id(id, |ui| {
+                            ui.set_min_height(135. - ui.spacing().item_spacing.y)
+                        });
+                        layout.finish(ui, row, y);
+                    }
+                }
+                assert!(seen.contains(&target));
+                assert!(seen.len() <= 7);
+                assert!((ui.cursor().min.y - start - 675000.).abs() < 1.);
+            });
+        }
+    });
+    out.textures_delta.clear();
+}
+
 // Retain the first appearance and the original file order, even for interleaved packages.
-fn package_rows<'a>(items: &[&'a Item]) -> Vec<Vec<&'a Item>> {
-    let mut rows: Vec<Vec<&Item>> = Vec::new();
+// Borrow standalone rows directly from the filter result. Only packages
+// with two or more matching files need their own allocation.
+fn package_rows<'a>(items: &'a [&'a Item]) -> Vec<std::borrow::Cow<'a, [&'a Item]>> {
+    let mut rows: Vec<std::borrow::Cow<'a, [&'a Item]>> = Vec::new();
     let mut positions = std::collections::HashMap::new();
-    for &item in items {
+    for item in items {
         let index = item.package.as_ref().map_or(rows.len(), |tag| {
             *positions.entry(tag.id).or_insert(rows.len())
         });
         if index == rows.len() {
-            rows.push(Vec::new());
+            rows.push(std::borrow::Cow::Borrowed(std::slice::from_ref(item)));
+        } else {
+            rows[index].to_mut().push(*item);
         }
-        rows[index].push(item);
     }
     rows
 }
@@ -1013,7 +1156,10 @@ fn packages_preserve_order_and_identity() {
             item
         })
         .collect();
-    let rows = package_rows(&files.iter().collect::<Vec<_>>());
+    let filtered = files.iter().collect::<Vec<_>>();
+    let rows = package_rows(&filtered);
+    assert!(matches!(rows[1], std::borrow::Cow::Borrowed(_)));
+    assert!(matches!(rows[0], std::borrow::Cow::Owned(_)));
     assert_eq!(
         rows.iter()
             .map(|r| r.iter().map(|i| i.id).collect::<Vec<_>>())
@@ -1851,20 +1997,13 @@ impl App {
                         || i.url.host_str().unwrap_or("").contains(&search))
             })
             .collect();
-        let eligible: std::collections::BTreeSet<_> = items.iter().map(|i| i.id).collect();
-        self.dashboard.restrict_marks(&eligible);
+        self.dashboard.restrict_marks(items.iter().map(|i| i.id));
         if !inspector_only && !items.is_empty() {
             ui.horizontal_wrapped(|ui| {
-                let mut all = !eligible.is_empty() && self.dashboard.marked.len() == eligible.len();
-                if ui
-                    .add_enabled(
-                        !eligible.is_empty(),
-                        egui::Checkbox::new(&mut all, "Select all shown"),
-                    )
-                    .changed()
-                {
+                let mut all = self.dashboard.marked.len() == items.len();
+                if ui.checkbox(&mut all, "Select all shown").changed() {
                     self.dashboard.marked = if all {
-                        eligible.clone()
+                        items.iter().map(|i| i.id).collect()
                     } else {
                         Default::default()
                     };
@@ -1891,9 +2030,6 @@ impl App {
                     {
                         self.dashboard.removing = self.dashboard.marked.iter().copied().collect();
                     }
-                }
-                if eligible.len() < items.len() {
-                    ui.small("Select a filename for actions.");
                 }
             });
         }
@@ -1961,25 +2097,45 @@ impl App {
                             self.dashboard.search.clear();
                         }
                     }
+                    let mut layout = std::mem::take(&mut self.dashboard.transfer_layout);
+                    layout.prepare(ui, self.items.len());
                     for group in package_rows(&items) {
                         if group.len() > 1 {
-                            let filtered = self.dashboard.filter != 0 || !search.is_empty();
-                            let open = ui
-                                .push_id(("package", group[0].id), |ui| {
-                                    self.dashboard.package_header(
-                                        ui,
-                                        &group,
-                                        &mut transfer,
-                                        filtered,
-                                    )
-                                })
-                                .inner;
+                            let package = group[0].package.as_ref().unwrap().id;
+                            let row = TransferRow::Header(package);
+                            let open = if let Some(top) = layout.begin(ui, row) {
+                                let filtered = self.dashboard.filter != 0 || !search.is_empty();
+                                let open = ui
+                                    .push_id(("package", group[0].id), |ui| {
+                                        self.dashboard.package_header(
+                                            ui,
+                                            &group,
+                                            &mut transfer,
+                                            filtered,
+                                        )
+                                    })
+                                    .inner;
+                                layout.finish(ui, row, top);
+                                open
+                            } else {
+                                self.dashboard.expanded.contains(&package)
+                            };
                             if !open {
                                 continue;
                             }
                         }
                         let nested = group.len() > 1;
-                        for i in group {
+                        for &i in group.iter() {
+                            let key = TransferRow::File {
+                                id: i.id,
+                                nested,
+                                progress: i.size.is_some_and(|n| n > 0),
+                                focused: focus == Some(i.id),
+                                failed: i.status == Status::Error,
+                            };
+                            let Some(top) = layout.begin(ui, key) else {
+                                continue;
+                            };
                             ui.push_id(i.id, |ui| {
                                 let row = |ui: &mut Ui| {
                                     Frame::new()
@@ -2213,8 +2369,10 @@ impl App {
                                     row(ui);
                                 }
                             });
+                            layout.finish(ui, key, top);
                         }
                     }
+                    self.dashboard.transfer_layout = layout;
                 });
         }
         if split || inspector_only {
@@ -2400,9 +2558,8 @@ impl App {
             self.dashboard.checks = checks;
         }
         if !self.dashboard.removing.is_empty() {
-            self.dashboard.removing.retain(|id| {
-                eligible.contains(id) && items.iter().any(|i| i.id == *id && i.live.is_none())
-            });
+            self.dashboard
+                .restrict_removal(items.iter().filter(|i| i.live.is_none()).map(|i| i.id));
             let mut confirm = false;
             let mut cancel = false;
             let modal = egui::Modal::new(egui::Id::unique("remove-dashboard"))

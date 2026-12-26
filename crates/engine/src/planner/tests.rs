@@ -6,7 +6,7 @@ const MB: u64 = 1 << 20;
 fn check_invariants(p: &Planner) {
     let mut expect = 0;
     let mut workers = std::collections::HashSet::new();
-    for s in p.segments() {
+    for (i, s) in p.segments().iter().enumerate() {
         assert_eq!(s.start, expect, "segments contiguous: {:?}", p.segments());
         assert!(
             s.start <= s.cursor && s.cursor <= s.reserved && s.reserved <= s.end,
@@ -14,11 +14,54 @@ fn check_invariants(p: &Planner) {
         );
         assert!(s.start < s.end, "no empty segments: {s:?}");
         if let Some(w) = s.worker {
+            assert_eq!(p.owners.get(&w), Some(&i));
+            assert_eq!(p.room(w, s.reserved), Some(s.end - s.reserved));
             assert!(workers.insert(w), "worker {w} holds two segments");
         }
         expect = s.end;
     }
     assert_eq!(expect, p.size());
+    assert_eq!(p.active_workers(), workers.len());
+    assert_eq!(
+        p.receiving_workers(),
+        p.segments().iter().filter(|s| s.receiving).count()
+    );
+}
+
+#[test]
+fn fragmented_resume_keeps_only_live_workers_indexed() {
+    let saved: Vec<_> = (0..5000)
+        .map(|n| {
+            let start = n * MB;
+            SavedSegment {
+                start,
+                cursor: if n < 4998 { start + MB } else { start },
+                end: start + MB,
+            }
+        })
+        .collect();
+    let mut p = Planner::resume(5000 * MB, MB / 4, &saved).unwrap();
+    assert_eq!(p.active_workers(), 0);
+    let last = p.assign(u32::MAX, Some(4999 * MB)).unwrap();
+    assert_eq!(last.from, 4999 * MB);
+    let first = p.assign(9, None).unwrap();
+    let split = p.assign(77, None).unwrap();
+    assert_eq!(split.from, first.from + MB / 2);
+    check_invariants(&p);
+
+    // The earlier split shifted the final worker. Absorbing the split shifts
+    // it back without disturbing a pending write or a later reassignment.
+    assert_eq!(p.claim(u32::MAX, last.from, 42), Claim::Granted(42));
+    assert!(p.absorb_next(9));
+    assert_eq!(p.claim(77, split.from, 1), Claim::Lost);
+    assert_eq!(p.room(u32::MAX, last.from + 42), Some(MB - 42));
+    assert_eq!(p.commit(u32::MAX, last.from + 42), None);
+    p.release(u32::MAX);
+    assert!(!p.holds(u32::MAX));
+    let retry = p.assign(33, None).unwrap();
+    assert_eq!(retry.from, last.from + 42);
+    assert_eq!(retry.written, 42);
+    check_invariants(&p);
 }
 
 #[test]

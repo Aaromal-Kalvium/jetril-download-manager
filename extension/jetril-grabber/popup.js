@@ -10,7 +10,7 @@ let items = [], visible = [], selectionOnly = false, message = "", error = "";
 const picked = new Set();
 let buttonsOnly = false, lastDocument;
 let sending = false;
-let sentBatch = "";
+let sentBatch = [];
 const maxMessageBytes = 1048576;
 const encoder = new TextEncoder();
 const envelopeBytes = encoder.encode(JSON.stringify({links:[]})).length;
@@ -23,21 +23,38 @@ function classify(item) {
   item.tag = item.magnet ? "magnet" : ext || "link";
 }
 function marked() { return visible.filter(item => picked.has(item.href)); }
+// Rebuild only on bulk changes, filtering or a new delivery.
+// The scanner deduplicates URLs. Marking the previous delivery as an ordered
+// subsequence lets a single checkbox update its exact sent state in O(1).
+let selectedCount = 0, selectedBytes = 0, selectedFromLast = 0;
+function countItem(item, delta) {
+  selectedCount += delta;
+  selectedBytes += delta * item.bytes;
+  if (item.inLast) selectedFromLast += delta;
+}
+function recount() {
+  selectedCount = selectedBytes = selectedFromLast = 0;
+  let next = 0;
+  for (const item of visible) {
+    item.inLast = item.href === sentBatch[next];
+    if (item.inLast) next++;
+    if (picked.has(item.href)) countItem(item, 1);
+  }
+}
 function update() {
-  const selected = marked();
-  const n = selected.length;
-  const bytes = selected.reduce((sum, item) => sum + item.bytes, envelopeBytes + Math.max(0, n - 1));
+  const n = selectedCount;
+  const bytes = envelopeBytes + selectedBytes + Math.max(0, n - 1);
   const tooLarge = bytes > maxMessageBytes;
   el("all").disabled = !visible.length;
   el("all").checked = !!n && n === visible.length;
   el("all").indeterminate = n > 0 && n < visible.length;
   el("save").disabled = el("copy").disabled = !n;
-  const sent = !!sentBatch && selected.map(i => i.href).join("\r\n") === sentBatch;
+  const sent = n > 0 && selectedFromLast === n && sentBatch.length === n;
   el("send").hidden = tooLarge;
   el("send").disabled = sending || !n || tooLarge || sent;
   el("split").hidden = !tooLarge;
   el("split").disabled = sending || !tooLarge || !lastDocument || sent;
-  el("send").textContent = sending ? "Sendingâ€¦" : "Send to Jetril";
+  el("send").textContent = sending ? "Sending…" : "Send to Jetril";
   el("status").textContent = sent ? "Already sent for review." : tooLarge ? oversized : message || (n + (visible.length > pageSize ? " selected across pages" : " selected"));
   if (!error && !message.startsWith("Scan limit")) message = "";
 }
@@ -58,6 +75,7 @@ function draw() {
   el("empty").textContent = error || (!items.length ? "No links found. Open a page containing links and scan again." :
     buttonsOnly && !items.some(i => i.button) ? "No file buttons found. Finish verification, then scan again." :
     selectionOnly && !items.some(i => i.selected) ? "Highlight links on the page, then reopen Jetril." : "Try another search or file type.");
+  recount();
   showPage(0);
 }
 function showPage(start) {
@@ -75,7 +93,9 @@ function showPage(start) {
     check.type = "checkbox";
     check.checked = picked.has(item.href);
     check.onchange = () => {
+      if (check.checked === picked.has(item.href)) return;
       if (check.checked) picked.add(item.href); else picked.delete(item.href);
+      countItem(item, check.checked ? 1 : -1);
       update();
     };
     const text = document.createElement("span");
@@ -98,7 +118,7 @@ async function scan() {
   el("refresh").disabled = true;
   const previous = new Set(items.map(i => i.href));
   const checked = new Set(picked);
-  items = []; error = "Scanningâ€¦"; message = error;
+  items = []; error = "Scanning…"; message = error;
   el("kind").value = el("search").value = "";
   picked.clear();
   draw();
@@ -111,7 +131,7 @@ async function scan() {
     const samePage = !!documentId && documentId === lastDocument;
     lastDocument = documentId;
     if (!samePage) {
-      sentBatch = "";
+      sentBatch = [];
       void latestDelivery(documentId);
     }
     el("kind").querySelector('[value="new"]').disabled = !samePage;
@@ -140,6 +160,7 @@ el("search").oninput = el("kind").onchange = draw;
 el("all").onchange = () => {
   const on = el("all").checked;
   for (const item of visible) if (on) picked.add(item.href); else picked.delete(item.href);
+  recount();
   for (const check of el("list").querySelectorAll("input")) check.checked = on;
   update();
 };
@@ -157,7 +178,8 @@ el("send").onclick = async () => {
   try {
     const reply = await chrome.runtime.sendNativeMessage("org.jetril.grabber", {links});
     if (reply?.status === "accepted") {
-      sentBatch = links.join("\r\n");
+      sentBatch = links;
+      recount();
       note = "Sent " + links.length + " to Jetril for review.";
     } else if (reply?.status === "upgrade") {
       note = "Exit the older app, install the latest Jetril version and try again.";
@@ -222,10 +244,11 @@ el("split").onclick = async () => {
     el("refresh").disabled = false;
   }
   if (job.status === "accepted") {
-    sentBatch = links.join("\r\n");
+    sentBatch = links;
   } else if (job.confirmed) {
     for (const url of links.slice(0, job.confirmed)) picked.delete(url);
   }
+  recount();
   showPage(offset);
   el("status").textContent = deliveryNote(job);
 };

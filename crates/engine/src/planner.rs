@@ -13,6 +13,7 @@
 //! split can never cut into bytes that are being written.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 pub type WorkerId = u32;
 
@@ -83,6 +84,9 @@ pub struct Planner {
     preempt_after: std::time::Duration,
     /// Sorted by `start`, contiguous, covering `[0, size)`.
     segs: Vec<Segment>,
+    /// Active workers only. The per-buffer claim and room checks run under a
+    /// shared lock and must not scan finished segments of a fragmented resume.
+    owners: BTreeMap<WorkerId, usize>,
 }
 
 impl Planner {
@@ -98,6 +102,7 @@ impl Planner {
             min_split: min_split.max(1),
             preempt_after: std::time::Duration::ZERO,
             segs,
+            owners: BTreeMap::new(),
         }
     }
 
@@ -136,6 +141,7 @@ impl Planner {
             min_split: min_split.max(1),
             preempt_after: std::time::Duration::ZERO,
             segs,
+            owners: BTreeMap::new(),
         })
     }
 
@@ -168,14 +174,14 @@ impl Planner {
     }
 
     pub fn active_workers(&self) -> usize {
-        self.segs.iter().filter(|s| s.worker.is_some()).count()
+        self.owners.len()
     }
 
     /// Workers that have received data for their current segment (not just connecting).
     pub fn receiving_workers(&self) -> usize {
-        self.segs
-            .iter()
-            .filter(|s| s.worker.is_some() && s.receiving)
+        self.owners
+            .values()
+            .filter(|&&i| self.segs[i].receiving)
             .count()
     }
 
@@ -186,27 +192,24 @@ impl Planner {
 
         // 1. An unassigned, unfinished segment — prefer the one continuing where `w` stopped.
         let open = |s: &Segment| s.worker.is_none() && s.unclaimed() > 0;
-        let pick = self
-            .segs
-            .iter()
-            .position(|s| open(s) && Some(s.start) == after)
+        let adjacent = after.and_then(|a| self.segs.binary_search_by_key(&a, |s| s.start).ok());
+        let pick = adjacent
+            .filter(|&i| open(&self.segs[i]))
             .or_else(|| self.segs.iter().position(open));
         if let Some(i) = pick {
             return Some(self.give(i, w, None));
         }
 
         // 2. IDM's reassign rule: the next segment's connection hasn't started receiving.
-        if let Some(a) = after
-            && let Some(i) = self.segs.iter().position(|s| {
-                s.start == a
-                    && s.worker.is_some()
-                    && !s.receiving
-                    && s.unclaimed() > 0
-                    && s.given_at.is_none_or(|t| t.elapsed() >= self.preempt_after)
-            })
-        {
-            let pre = self.segs[i].worker;
-            return Some(self.give(i, w, pre));
+        if let Some(i) = adjacent {
+            let s = &self.segs[i];
+            if let Some(previous) = s.worker
+                && !s.receiving
+                && s.unclaimed() > 0
+                && s.given_at.is_none_or(|t| t.elapsed() >= self.preempt_after)
+            {
+                return Some(self.give(i, w, Some(previous)));
+            }
         }
 
         // 3. Split the largest remaining segment in half.
@@ -227,6 +230,12 @@ impl Planner {
         let end = seg.end;
         self.segs[i].end = mid;
         self.segs.insert(i + 1, fresh(mid, end, Some(w)));
+        for index in self.owners.values_mut() {
+            if *index > i {
+                *index += 1;
+            }
+        }
+        self.owners.insert(w, i + 1);
         Some(Assignment {
             from: mid,
             to: end,
@@ -235,18 +244,28 @@ impl Planner {
         })
     }
 
+    // Most single-connection transfers never split. Keep their hot path
+    // to one direct worker check instead of looking up the map twice.
+    fn owned_index(&self, w: WorkerId) -> Option<usize> {
+        if let [only] = self.segs.as_slice() {
+            return (only.worker == Some(w)).then_some(0);
+        }
+        self.owners.get(&w).copied()
+    }
+
     /// How many bytes worker `w` may still fetch from `at` before its segment ends (the end
     /// moves down when the segment is split). `None`: `w` no longer owns a segment.
     pub fn room(&self, w: WorkerId, at: u64) -> Option<u64> {
-        let s = self.segs.iter().find(|s| s.worker == Some(w))?;
+        let s = &self.segs[self.owned_index(w)?];
         Some(s.end.saturating_sub(at))
     }
 
     /// Worker `w` wants to write `len` bytes at `pos` (its next unwritten position).
     pub fn claim(&mut self, w: WorkerId, pos: u64, len: u64) -> Claim {
-        let Some(s) = self.segs.iter_mut().find(|s| s.worker == Some(w)) else {
+        let Some(i) = self.owned_index(w) else {
             return Claim::Lost;
         };
+        let s = &mut self.segs[i];
         if pos != s.reserved {
             return Claim::Lost;
         }
@@ -262,9 +281,11 @@ impl Planner {
     /// now complete (the worker is released and should call [`assign`](Self::assign) with
     /// `after = Some(end)`).
     pub fn commit(&mut self, w: WorkerId, upto: u64) -> Option<u64> {
-        let s = self.segs.iter_mut().find(|s| s.worker == Some(w))?;
+        let i = self.owned_index(w)?;
+        let s = &mut self.segs[i];
         s.cursor = upto.clamp(s.cursor, s.reserved);
         if s.cursor == s.end {
+            self.owners.remove(&w);
             s.worker = None;
             s.receiving = false;
             return Some(s.end);
@@ -275,7 +296,8 @@ impl Planner {
     /// Worker `w` failed or stopped: its segment becomes unassigned and uncommitted claims are
     /// dropped (those bytes will be fetched again).
     pub fn release(&mut self, w: WorkerId) {
-        if let Some(s) = self.segs.iter_mut().find(|s| s.worker == Some(w)) {
+        if let Some(i) = self.owners.remove(&w) {
+            let s = &mut self.segs[i];
             s.worker = None;
             s.reserved = s.cursor;
             s.receiving = false;
@@ -284,7 +306,7 @@ impl Planner {
 
     /// Whether worker `w` holds a segment (it is fetching one).
     pub fn holds(&self, w: WorkerId) -> bool {
-        self.segs.iter().any(|s| s.worker == Some(w))
+        self.owners.contains_key(&w)
     }
 
     /// Worker `w`, at the end of its segment, takes over the next one if nothing of it has
@@ -292,7 +314,7 @@ impl Planner {
     /// GET) keeps reading instead of leaving those bytes to a range request the server may
     /// ignore. The next segment's worker, if any, loses it (its claims come back `Lost`).
     pub fn absorb_next(&mut self, w: WorkerId) -> bool {
-        let Some(i) = self.segs.iter().position(|s| s.worker == Some(w)) else {
+        let Some(i) = self.owned_index(w) else {
             return false;
         };
         let Some(next) = self.segs.get(i + 1).copied() else {
@@ -303,6 +325,14 @@ impl Planner {
         }
         self.segs[i].end = next.end;
         self.segs.remove(i + 1);
+        if let Some(previous) = next.worker {
+            self.owners.remove(&previous);
+        }
+        for index in self.owners.values_mut() {
+            if *index > i {
+                *index -= 1;
+            }
+        }
         true
     }
 
@@ -320,11 +350,17 @@ impl Planner {
             end: self.size,
             ..first
         }];
+        self.owners.clear();
+        self.owners.insert(w, 0);
         self.min_split = u64::MAX;
         true
     }
 
     fn give(&mut self, i: usize, w: WorkerId, preempted: Option<WorkerId>) -> Assignment {
+        if let Some(previous) = preempted {
+            self.owners.remove(&previous);
+        }
+        self.owners.insert(w, i);
         let s = &mut self.segs[i];
         s.worker = Some(w);
         s.receiving = false;

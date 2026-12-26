@@ -267,7 +267,51 @@ enum Row {
 }
 
 type ArchiveKey = (String, String, u8, String);
+type PartSets = std::collections::BTreeMap<ArchiveKey, std::collections::BTreeSet<u32>>;
+
+// Check the actual inputs instead of relying on every editor and asynchronous
+// probe to set a dirty flag. Keep URLs, browser headers and passwords out.
+struct ReviewInput {
+    name: String,
+    fragment: Option<String>,
+    pkg: usize,
+    size: Option<u64>,
+    ready: bool,
+}
+
+struct ReviewAnalysis {
+    rows: Vec<ReviewInput>,
+    packages: Vec<(String, std::collections::BTreeMap<String, String>)>,
+    listed: Vec<PathBuf>,
+    sets: PartSets,
+    ready: PartSets,
+    mirrors: Vec<String>,
+    totals: std::collections::BTreeMap<ArchiveKey, u32>,
+    warning: Option<String>,
+}
+
+impl ReviewAnalysis {
+    fn matches(&self, g: &Grabber) -> bool {
+        self.rows.len() == g.links.len()
+            && self.packages.len() == g.packages.len()
+            && self.rows.iter().zip(&g.links).all(|(row, l)| {
+                row.pkg == l.pkg
+                    && row.size == l.size
+                    && row.name == l.name
+                    && row.fragment.as_deref() == l.url.fragment()
+                    && row.ready == g.part_ready(l)
+            })
+            && self
+                .packages
+                .iter()
+                .zip(&g.packages)
+                .all(|((folder, checks), p)| folder == &p.folder && checks == &p.checks)
+            && self.listed == g.listed_parts
+            && self.totals == g.totals
+    }
+}
 pub struct Grabber {
+    analysis: Option<Arc<ReviewAnalysis>>,
     pub listed_parts: Vec<PathBuf>,
     totals: std::collections::BTreeMap<ArchiveKey, u32>,
     parts_open: bool,
@@ -419,13 +463,60 @@ impl Grabber {
         }
     }
 
-    fn part_sets(&self) -> std::collections::BTreeMap<ArchiveKey, std::collections::BTreeSet<u32>> {
-        self.parts(false)
+    fn part_ready(&self, l: &Link) -> bool {
+        l.on && matches!(l.state, LinkState::Online) && self.shows(l)
     }
-    fn parts(
-        &self,
-        ready: bool,
-    ) -> std::collections::BTreeMap<ArchiveKey, std::collections::BTreeSet<u32>> {
+
+    fn review_analysis(&mut self) -> Arc<ReviewAnalysis> {
+        if let Some(previous) = &self.analysis
+            && previous.matches(self)
+        {
+            return Arc::clone(previous);
+        }
+        let (sets, ready) = self.archive_parts();
+        let mirrors = self.mirrors();
+        let mut gaps = self.gaps_for(&sets);
+        for (key, indices) in &sets {
+            let count = indices.difference(&ready[key]).count();
+            if count > 0 {
+                gaps.push(format!("{} · {count} unselected or unverified", key.1));
+            }
+        }
+        let warning = mirrors.first().or_else(|| gaps.first()).map(|first| {
+            format!(
+                "Check mirrors and parts ({}) · {first}",
+                mirrors.len() + gaps.len()
+            )
+        });
+        let result = Arc::new(ReviewAnalysis {
+            rows: self
+                .links
+                .iter()
+                .map(|l| ReviewInput {
+                    name: l.name.clone(),
+                    fragment: l.url.fragment().map(str::to_owned),
+                    pkg: l.pkg,
+                    size: l.size,
+                    ready: self.part_ready(l),
+                })
+                .collect(),
+            packages: self
+                .packages
+                .iter()
+                .map(|p| (p.folder.clone(), p.checks.clone()))
+                .collect(),
+            listed: self.listed_parts.clone(),
+            sets,
+            ready,
+            mirrors,
+            warning,
+            totals: self.totals.clone(),
+        });
+        self.analysis = Some(Arc::clone(&result));
+        result
+    }
+
+    fn archive_parts(&self) -> (PartSets, PartSets) {
         fn key(folder: &std::path::Path, name: &str) -> Option<(ArchiveKey, u32)> {
             let name = name.to_lowercase();
             let v = mdm_extract::volume_key(&name)?;
@@ -452,7 +543,8 @@ impl Grabber {
                 .to_lowercase();
             Some(((folder, v.base, v.kind as u8, ext.to_owned()), v.index))
         }
-        let mut sets = std::collections::BTreeMap::<_, std::collections::BTreeSet<u32>>::new();
+        let mut sets = PartSets::new();
+        let mut ready = PartSets::new();
         for l in &self.links {
             let folder = &self.packages[l.pkg].folder;
             let dir = if folder.trim().is_empty() {
@@ -462,9 +554,10 @@ impl Grabber {
             };
             let part = key(&dir, &l.name).or_else(|| key(&dir, &fragment_name(&l.url)?));
             if let Some((k, i)) = part {
-                let indices = sets.entry(k).or_default();
-                if !ready || (l.on && self.shows(l) && matches!(l.state, LinkState::Online)) {
-                    indices.insert(i);
+                sets.entry(k.clone()).or_default().insert(i);
+                let checked = ready.entry(k).or_default();
+                if self.part_ready(l) {
+                    checked.insert(i);
                 }
             }
         }
@@ -475,14 +568,15 @@ impl Grabber {
                 && let Some(indices) = sets.get_mut(&k)
             {
                 indices.insert(i);
+                ready.entry(k).or_default().insert(i);
             }
         }
-        sets
+        (sets, ready)
     }
 
     #[cfg(test)]
     fn gaps(&self) -> Vec<String> {
-        self.gaps_for(&self.part_sets())
+        self.gaps_for(&self.archive_parts().0)
     }
     fn gaps_for(
         &self,
@@ -832,6 +926,7 @@ impl Grabber {
         delete_default: bool,
     ) -> Self {
         Grabber {
+            analysis: None,
             packages: Vec::new(),
             links: Vec::new(),
             source: String::new(),
@@ -1537,29 +1632,19 @@ impl Grabber {
             o.x + 341.0,
             "grabber-source",
         );
-        let sets = self.part_sets();
-        let mirrors = self.mirrors();
+        let analysis = self.review_analysis();
+        let ReviewAnalysis {
+            sets,
+            ready,
+            mirrors,
+            ..
+        } = analysis.as_ref();
         let shift = if sets.is_empty() && mirrors.is_empty() {
             0.0
         } else {
-            let ready = self.parts(true);
-            let mut gaps = mirrors.clone();
-            gaps.extend(self.gaps_for(&sets));
-            for (k, indices) in &sets {
-                let count = indices.difference(&ready[k]).count();
-                if count > 0 {
-                    gaps.push(format!("{} · {count} unselected or unverified", k.1));
-                }
-            }
-            let text = if gaps.is_empty() {
-                egui::RichText::new("Archive parts · Check totals and numbering…")
-            } else {
-                egui::RichText::new(format!(
-                    "Check mirrors and parts ({}) · {}",
-                    gaps.len(),
-                    gaps[0]
-                ))
-                .color(winui::ERROR())
+            let text = match &analysis.warning {
+                Some(warning) => egui::RichText::new(warning).color(winui::ERROR()),
+                None => egui::RichText::new("Archive parts · Check totals and numbering…"),
             };
             if ui
                 .put(
@@ -1574,8 +1659,8 @@ impl Grabber {
             egui::Window::new("Mirrors and archive parts").open(&mut opened).default_width(420.0).vscroll(true).max_height(365.0).show(ui.ctx(),|ui|{
                 ui.label("Checks filenames in this review (including unchecked links) and the download list for the same folder. File contents and availability are not verified.");
                 ui.label("Set the expected total to check the final part. Zero means unknown.");
-                for warning in &mirrors {ui.label(warning);}
-                for (k,indices) in &sets {
+                for warning in mirrors {ui.label(warning);}
+                for (k,indices) in sets {
                     ui.separator();
                     ui.label(format!("{} · {} · {} numbered parts",k.1,k.3,indices.len()));
                     ui.small(&k.0);
@@ -2674,6 +2759,78 @@ mod tests {
     }
 
     #[test]
+    fn review_analysis_tracks_edits_and_probe_results() {
+        let mut g = Grabber::new(PathBuf::new(), vec![], false, false);
+        g.add(
+            vec![
+                link("https://a.org/test.part01.rar", None),
+                link("https://b.org/test.part03.rar", None),
+            ],
+            String::new(),
+            |_| false,
+        );
+        for l in &mut g.links {
+            l.state = LinkState::Online;
+        }
+        for p in &mut g.packages {
+            p.folder = "parts".into();
+        }
+        let initial = g.review_analysis();
+        assert!(Arc::ptr_eq(&initial, &g.review_analysis()));
+        assert!(initial.warning.as_ref().unwrap().contains("part 2"));
+        g.listed_parts
+            .push(PathBuf::from("unrelated/test.part02.rar"));
+        assert_eq!(initial.warning, g.review_analysis().warning);
+        g.listed_parts.push(PathBuf::from("parts/test.part02.rar"));
+        let filled = g.review_analysis();
+        assert_eq!(filled.warning, None);
+        g.links[0].on = false;
+        assert!(
+            g.review_analysis()
+                .warning
+                .as_ref()
+                .unwrap()
+                .contains("unverified")
+        );
+        g.links[0].on = true;
+        g.links[0].state = LinkState::Verify;
+        assert!(g.review_analysis().warning.is_some());
+        g.links[0].state = LinkState::Online;
+        let key = filled.sets.keys().next().unwrap().clone();
+        g.totals.insert(key, 5);
+        assert!(
+            g.review_analysis()
+                .warning
+                .as_ref()
+                .unwrap()
+                .contains("part 4")
+        );
+        g.totals.clear();
+        g.links[1].name = g.links[0].name.clone();
+        assert_eq!(g.review_analysis().mirrors.len(), 1);
+        g.links[0].size = Some(10);
+        g.links[1].size = Some(20);
+        assert!(g.review_analysis().mirrors[0].starts_with("Conflicting sizes"));
+        g.packages[g.links[1].pkg].folder = "elsewhere".into();
+        assert!(g.review_analysis().mirrors.is_empty());
+        let previous = g.review_analysis();
+        g.packages[0]
+            .checks
+            .insert("file.zip".into(), "a".repeat(64));
+        assert!(!Arc::ptr_eq(&previous, &g.review_analysis()));
+        g.links[1].name = "unknown".into();
+        g.links[1].url.set_fragment(Some("second.part07.rar"));
+        assert!(
+            g.review_analysis()
+                .sets
+                .keys()
+                .any(|k| k.1.contains("second"))
+        );
+        g.links.clear();
+        assert!(g.review_analysis().sets.is_empty());
+    }
+
+    #[test]
     fn reliability_regular_mirrors_and_manifest() {
         let mut g = Grabber::new(PathBuf::new(), vec![], false, false);
         g.add(
@@ -2753,7 +2910,7 @@ mod tests {
         g.links[0].on = true;
         g.links[1].on = true;
         g.links[1].state = LinkState::Verify;
-        assert_eq!(g.parts(true).values().next().unwrap().len(), 1);
+        assert_eq!(g.archive_parts().1.values().next().unwrap().len(), 1);
         g.checkpoint().unwrap();
         g.load_review(&path).unwrap();
         assert!(g.links[0].on);
@@ -2786,7 +2943,12 @@ mod tests {
         assert_eq!(g.gaps(), vec!["test: part 1"]);
         g.listed_parts.push(PathBuf::from("other/test.part01.rar"));
         assert!(g.gaps().is_empty());
-        let key = g.part_sets().into_keys().find(|k| k.0 == "other").unwrap();
+        let key = g
+            .archive_parts()
+            .0
+            .into_keys()
+            .find(|k| k.0 == "other")
+            .unwrap();
         g.totals.insert(key.clone(), 4);
         assert_eq!(g.gaps(), vec!["test: part 3–4"]);
         let dir = tempfile::tempdir().unwrap();
@@ -3232,6 +3394,17 @@ mod tests {
         let start = std::time::Instant::now();
         g.add(links, String::new(), |_| false);
         let import = start.elapsed();
+        let start = std::time::Instant::now();
+        let initial = g.review_analysis();
+        let cold = start.elapsed();
+        let start = std::time::Instant::now();
+        for _ in 0..10 {
+            assert!(Arc::ptr_eq(&initial, &g.review_analysis()));
+        }
+        eprintln!(
+            "5000 links, first analysis {cold:?}, 10 unchanged checks {:?}",
+            start.elapsed()
+        );
         assert_eq!(g.packages.len(), 2500);
         let start = std::time::Instant::now();
         for _ in 0..10 {

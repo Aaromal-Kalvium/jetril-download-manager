@@ -191,6 +191,30 @@ with sync_playwright() as p, tempfile.TemporaryDirectory() as temp:
         assert popup.evaluate('window.sent.at(-1).data.links') == [
             f'https://fixture.test/batch{i}.zip' for i in range(5000)]
         assert popup.evaluate("document.body.scrollWidth <= 410 && document.querySelector('footer').getBoundingClientRect().bottom <= 500")
+        # Instrument membership checks, not wall time. A row change must not
+        # scan the 5,000-link selection, even when matching a previous send.
+        reads = popup.evaluate("""() => {
+            let count = 0;
+            const has = picked.has;
+            picked.has = function (href) { count++; return has.call(this, href); };
+            try {
+                const row = document.querySelector('.row input');
+                row.click();
+                if (document.getElementById('send').disabled) throw Error('still sent after unchecking');
+                row.click();
+                if (!document.getElementById('send').disabled) throw Error('duplicate allowed');
+                const toggles = count;
+                count = 0;
+                document.getElementById('next').click();
+                return [toggles, count];
+            } finally {
+                delete picked.has;
+            }
+        }""")
+        print('Selection lookups for two toggles and paging:', reads)
+        assert reads[0] <= 2 and reads[1] <= 100
+        expect(popup.locator('#position')).to_have_text('3/50')
+        expect(popup.locator('#send')).to_be_disabled()
         popup.fill('#search','batch4999.zip')
         expect(popup.locator('.row')).to_have_count(1)
         expect(popup.locator('#pager')).to_be_hidden()
@@ -210,6 +234,17 @@ with sync_playwright() as p, tempfile.TemporaryDirectory() as temp:
         expect(popup.locator('#send')).to_be_disabled()
         assert popup.evaluate('window.sent.at(-1).data.links') == [
             'https://fixture.test/batch4999.zip?q=' + 'x'*225]
+        # Same count with a different URL must remain sendable. Restoring
+        # the previous filter should suppress duplicate delivery again.
+        popup.fill('#search','batch4998.zip')
+        expect(popup.locator('#send')).to_be_enabled()
+        popup.fill('#search','batch4999.zip')
+        expect(popup.locator('#send')).to_be_disabled()
+        popup.locator('.row input').first.uncheck()
+        expect(popup.locator('#copy')).to_be_disabled()
+        popup.locator('.row input').first.check()
+        expect(popup.locator('#copy')).to_be_enabled()
+        expect(popup.locator('#send')).to_be_disabled()
         print('PASS oversized selection warning and exact filtered send')
         # Exact wire limit, one additional byte and unsafe input.
         assert worker.evaluate("""() => {

@@ -1,4 +1,5 @@
 /target/
+/tools/queue-profiler/target/
 /ReviewPreview/
 /candidate/
 /Auto/

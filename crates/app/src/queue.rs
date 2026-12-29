@@ -159,34 +159,58 @@ pub fn retry_delay(tries: u32) -> Duration {
 /// wait at least `RETRY_DELAY` and are skipped after `retries` attempts.
 #[cfg(test)]
 pub fn to_start(q: &Queue, member: impl Fn(u64) -> Member, now: Instant) -> Vec<u64> {
-    prioritized(q, std::iter::empty(), member, |_| Default::default(), now)
+    prioritized(
+        q,
+        std::iter::empty(),
+        |id| (member(id), Default::default()),
+        now,
+    )
 }
 
-/// Count occupied slots before selecting work. Keep only enough candidates to
-/// fill the remaining slots, preserving insertion order within each priority.
+/// Preserve the download list order for ties. Files belonging to a saved
+/// queue already count against that queue and must never be counted twice.
+pub fn standalone(queues: &[Queue], candidates: impl Iterator<Item = u64>) -> Vec<u64> {
+    let mut ids: Vec<_> = candidates.collect();
+    if ids.is_empty() {
+        return ids;
+    }
+    let mut remaining: std::collections::HashSet<_> = ids.iter().copied().collect();
+    for id in queues.iter().flat_map(|q| &q.items) {
+        remaining.remove(id);
+        if remaining.is_empty() {
+            return Vec::new();
+        }
+    }
+    ids.retain(|id| remaining.remove(id));
+    ids
+}
+
+/// Read each membership record once. A later running file can shrink the
+/// available slots, so trim candidates only after all occupied slots are known.
 pub fn prioritized(
     q: &Queue,
-    extra: impl Iterator<Item = u64> + Clone,
-    member: impl Fn(u64) -> Member,
-    priority: impl Fn(u64) -> crate::model::PackagePriority,
+    extra: impl Iterator<Item = u64>,
+    lookup: impl Fn(u64) -> (Member, crate::model::PackagePriority),
     now: Instant,
 ) -> Vec<u64> {
     use crate::model::PackagePriority;
-    let ids = q.items.iter().copied().chain(extra);
     let mut free = q.files_at_once.max(1) as usize;
-    for id in ids.clone() {
-        if member(id) == Member::Running {
+    let mut high = Vec::new();
+    let mut normal = Vec::new();
+    let mut low = Vec::new();
+    for id in q.items.iter().copied().chain(extra) {
+        let (member, priority) = lookup(id);
+        if member == Member::Running {
             free -= 1;
             if free == 0 {
                 return Vec::new();
             }
+            continue;
         }
-    }
-    let mut high = Vec::new();
-    let mut normal = Vec::new();
-    let mut low = Vec::new();
-    for id in ids {
-        let ready = match member(id) {
+        if high.len() >= free {
+            continue;
+        }
+        let ready = match member {
             Member::Waiting => true,
             Member::Failed { at, tries } => {
                 q.schedule.retries.is_none_or(|max| tries < max)
@@ -195,13 +219,8 @@ pub fn prioritized(
             Member::Running | Member::Complete | Member::Held => false,
         };
         if ready {
-            match priority(id) {
-                PackagePriority::High => {
-                    high.push(id);
-                    if high.len() == free {
-                        break;
-                    }
-                }
+            match priority {
+                PackagePriority::High => high.push(id),
                 PackagePriority::Normal if high.len() + normal.len() < free => normal.push(id),
                 PackagePriority::Low if high.len() + normal.len() + low.len() < free => {
                     low.push(id)
@@ -210,8 +229,19 @@ pub fn prioritized(
             }
         }
     }
-    high.extend(normal.into_iter().chain(low).take(free - high.len()));
-    high
+    let mut picks = Vec::new();
+    for group in [high, normal, low] {
+        if picks.is_empty() {
+            picks = group;
+            picks.truncate(free);
+        } else {
+            picks.extend(group.into_iter().take(free - picks.len()));
+        }
+        if picks.len() == free {
+            break;
+        }
+    }
+    picks
 }
 
 /// True when the queue has nothing running and nothing it may still start (now or after a
@@ -255,6 +285,103 @@ mod tests {
     }
 
     #[test]
+    fn reads_each_queue_member_once_even_with_late_running_files() {
+        use crate::model::PackagePriority::*;
+        let queue = q(4, &(1..=4999).collect::<Vec<_>>());
+        let reads = std::cell::Cell::new(0);
+        let picks = prioritized(
+            &queue,
+            [5000].into_iter(),
+            |id| {
+                reads.set(reads.get() + 1);
+                (
+                    if id >= 4999 {
+                        Member::Running
+                    } else {
+                        Member::Waiting
+                    },
+                    if id == 4998 { High } else { Normal },
+                )
+            },
+            Instant::now(),
+        );
+        assert_eq!(picks, [4998, 1]);
+        assert_eq!(reads.get(), 5000);
+    }
+
+    #[test]
+    fn standalone_transfers_share_only_main_slots_and_keep_list_order() {
+        let queues = [q(2, &[1, 2]), q(1, &[3])];
+        let state = |id| {
+            (
+                if matches!(id, 3 | 4) {
+                    Member::Running
+                } else {
+                    Member::Waiting
+                },
+                Default::default(),
+            )
+        };
+        let now = Instant::now();
+        let active = standalone(&queues, [3, 4].into_iter());
+        assert_eq!(active, [4]);
+        assert_eq!(prioritized(&queues[0], active.into_iter(), state, now), [1]);
+        let selected = standalone(&queues, [9, 3, 4, 7, 1, 9].into_iter());
+        assert_eq!(selected, [9, 4, 7]);
+        let requested = |id| {
+            if id <= 2 {
+                (Member::Held, Default::default())
+            } else {
+                state(id)
+            }
+        };
+        assert_eq!(
+            prioritized(&queues[0], selected.into_iter(), requested, now),
+            [9]
+        );
+    }
+
+    #[test]
+    fn stable_priorities_match_reference_with_late_occupancy() {
+        use crate::model::PackagePriority::*;
+        let now = Instant::now();
+        let variants = [
+            (Member::Waiting, High),
+            (Member::Waiting, Normal),
+            (Member::Waiting, Low),
+            (Member::Held, High),
+            (Member::Running, Low),
+        ];
+        // All five-entry combinations, with the last two outside the saved queue.
+        for mut code in 0..variants.len().pow(5) {
+            let entries: [_; 5] = std::array::from_fn(|_| {
+                let entry = variants[code % variants.len()];
+                code /= variants.len();
+                entry
+            });
+            let lookup = |id: u64| entries[id as usize];
+            let occupied = entries.iter().filter(|e| e.0 == Member::Running).count();
+            let mut ready: Vec<_> = (0..5)
+                .filter(|&id| lookup(id).0 == Member::Waiting)
+                .collect();
+            ready.sort_by_key(|&id| match lookup(id).1 {
+                High => 0,
+                Normal => 1,
+                Low => 2,
+            });
+            for cap in 0..=5 {
+                let expected = ready
+                    .len()
+                    .min((cap.max(1) as usize).saturating_sub(occupied));
+                assert_eq!(
+                    prioritized(&q(cap, &[0, 1, 2]), 3..5, lookup, now),
+                    &ready[..expected]
+                );
+            }
+        }
+    }
+
+    #[test]
     fn schedule_5000_links() {
         use crate::model::PackagePriority::*;
         let mut queue = q(6, &(1..=5000).collect::<Vec<_>>());
@@ -271,31 +398,26 @@ mod tests {
             _ => Low,
         };
         assert_eq!(
-            prioritized(&queue, std::iter::empty(), state, rank, now),
+            prioritized(&queue, std::iter::empty(), |id| (state(id), rank(id)), now),
             vec![4998, 4999, 3, 4, 5]
         );
         queue.files_at_once = 1;
         assert!(
-            prioritized(
-                &queue,
-                std::iter::empty(),
-                state,
-                |_| panic!("full queue"),
-                now
-            )
-            .is_empty()
+            prioritized(&queue, std::iter::empty(), |id| (state(id), rank(id)), now).is_empty()
         );
         queue.files_at_once = 2;
         assert!(
             prioritized(
                 &queue,
                 [5001].into_iter(),
-                |id| if id == 5001 {
-                    Member::Running
-                } else {
-                    state(id)
-                },
-                rank,
+                |id| (
+                    if id == 5001 {
+                        Member::Running
+                    } else {
+                        state(id)
+                    },
+                    rank(id)
+                ),
                 now
             )
             .is_empty()

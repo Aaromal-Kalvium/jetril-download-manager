@@ -196,14 +196,14 @@ enum RssEvent {
 
 /// A download's standing (a gone one counts as complete: nothing to start).
 type Members = std::collections::HashMap<u64, (Member, model::PackagePriority)>;
-fn priority_in(members: &Members, id: u64) -> model::PackagePriority {
-    members.get(&id).map(|entry| entry.1).unwrap_or_default()
-}
-fn member_in(members: &Members, id: u64) -> Member {
+fn queue_entry(members: &Members, id: u64) -> (Member, model::PackagePriority) {
     members
         .get(&id)
-        .map(|entry| entry.0)
-        .unwrap_or(Member::Complete)
+        .copied()
+        .unwrap_or((Member::Complete, Default::default()))
+}
+fn member_in(members: &Members, id: u64) -> Member {
+    queue_entry(members, id).0
 }
 
 /// A file move's answer, from its thread.
@@ -5120,31 +5120,31 @@ impl App {
         self.dashboard
             .requested
             .retain(|id| member_in(&members, *id) == Member::Waiting);
-        let mut left = self.dashboard.requested.clone();
-        left.extend(self.items.iter().filter(|i| i.live.is_some()).map(|i| i.id));
-        for q in &self.queues {
-            for id in &q.items {
-                left.remove(id);
-            }
-        }
-        let mut starts = Vec::new();
-        for (index, q) in self.queues.iter().enumerate() {
-            let extra = left
+        let mut standalone = queue::standalone(
+            &self.queues,
+            self.items
                 .iter()
-                .copied()
-                .take(if index == 0 { left.len() } else { 0 });
+                .filter(|i| {
+                    i.status == Status::Downloading || self.dashboard.requested.contains(&i.id)
+                })
+                .map(|i| i.id),
+        )
+        .into_iter();
+        let mut starts = Vec::new();
+        for q in &self.queues {
+            // Only the main queue consumes standalone requests.
+            let extra = std::mem::take(&mut standalone);
             starts.extend(queue::prioritized(
                 q,
                 extra,
                 |id| {
-                    let m = member_in(&members, id);
+                    let (m, priority) = queue_entry(&members, id);
                     if m == Member::Running || self.dashboard.requested.contains(&id) {
-                        m
+                        (m, priority)
                     } else {
-                        Member::Held
+                        (Member::Held, priority)
                     }
                 },
-                |id| priority_in(&members, id),
                 now,
             ));
         }
@@ -5184,11 +5184,21 @@ impl App {
             }
             // Each download's standing, looked up once (a linear search per queued id before).
             let members = self.members(now);
+            let active = if q == 0 {
+                queue::standalone(
+                    &self.queues,
+                    self.items
+                        .iter()
+                        .filter(|i| i.status == Status::Downloading)
+                        .map(|i| i.id),
+                )
+            } else {
+                Vec::new()
+            };
             let starts = queue::prioritized(
                 &self.queues[q],
-                std::iter::empty(),
-                |id| member_in(&members, id),
-                |id| priority_in(&members, id),
+                active.into_iter(),
+                |id| queue_entry(&members, id),
                 now,
             );
             let started = !starts.is_empty();
@@ -10134,13 +10144,7 @@ fn live_package_pause() {
         let members = app.members(now);
         let mut q = app.queues[0].clone();
         q.files_at_once = 4;
-        queue::prioritized(
-            &q,
-            std::iter::empty(),
-            |id| member_in(&members, id),
-            |id| priority_in(&members, id),
-            now,
-        )
+        queue::prioritized(&q, std::iter::empty(), |id| queue_entry(&members, id), now)
     };
     assert_eq!(scheduled(&app), vec![2, 4, 1, 3]);
     assert_eq!(app.queues[0].items, vec![1, 2, 3, 4]);

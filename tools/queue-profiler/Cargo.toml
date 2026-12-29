@@ -1,0 +1,17 @@
+[package]
+name = "jetril-queue-profiler"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
+serde = { version = "1", features = ["derive"] }
+dhat = { version = "0.3.3", optional = true }
+tracy-client = { version = "0.19.1", optional = true, default-features = false, features = ["enable", "only-localhost", "ondemand"] }
+
+[features]
+heap = ["dep:dhat"]
+trace = ["dep:tracy-client"]

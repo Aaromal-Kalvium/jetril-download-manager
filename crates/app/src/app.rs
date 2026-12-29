@@ -5226,8 +5226,6 @@ impl App {
 
     /// Scheduler → Download limits: stop at the limit, go on when the window has room.
     fn check_limits(&mut self, now: Instant) {
-        self.quota
-            .record(now, self.items.iter().map(|i| (i.id, i.downloaded)));
         let s = &self.settings;
         let limit = u64::from(s.limits_mb.max(1)) << 20;
         let window = Duration::from_secs(u64::from(s.limits_hours.max(1)) * 3600);
@@ -5794,6 +5792,7 @@ impl App {
         let mut finished = Vec::new();
         let mut failed = Vec::new();
         let mut any_live = false;
+        let mut new_bytes = 0u64;
         for i in &mut self.items {
             if i.poll() {
                 self.dirty = true;
@@ -5804,8 +5803,11 @@ impl App {
                 }
             }
             any_live |= i.live.is_some();
+            new_bytes =
+                new_bytes.saturating_add(crate::quota::delta(&mut i.quota_previous, i.downloaded));
         }
         let now = Instant::now();
+        self.quota.record(now, new_bytes);
         self.check_limits(now);
         if !finished.is_empty() {
             self.sound(0);

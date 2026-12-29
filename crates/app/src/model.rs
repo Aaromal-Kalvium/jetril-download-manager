@@ -389,7 +389,7 @@ impl Recovery {
     }
 }
 
-/// One row of the download list. The persisted part is everything but `live`.
+/// One row of the download list, including transient runtime counters.
 #[derive(Serialize, Deserialize)]
 pub struct Item {
     pub id: u64,
@@ -398,6 +398,9 @@ pub struct Item {
     pub dest: PathBuf,
     pub size: Option<u64>,
     pub downloaded: u64,
+    /// Last progress observed in this session, independent of saved resume data.
+    #[serde(skip)]
+    pub quota_previous: Option<u64>,
     pub status: Status,
     /// Explicit hold, distinct from an interrupted transfer that may restart automatically.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -754,6 +757,7 @@ impl Item {
             dest,
             size: None,
             downloaded: 0,
+            quota_previous: None,
             status: Status::Queued,
             category,
             description: String::new(),

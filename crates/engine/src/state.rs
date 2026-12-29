@@ -105,7 +105,7 @@ impl ResumeState {
 
     /// Write as is (its segments must already be on disk).
     pub fn write(&self, path: &Path) -> io::Result<()> {
-        let json = serde_json::to_vec_pretty(self).map_err(io::Error::other)?;
+        let json = serde_json::to_vec(self).map_err(io::Error::other)?;
         craft_atomic::atomic_write(path, &json)
     }
 
@@ -271,6 +271,12 @@ mod tests {
         let loaded = ResumeState::load(&state_path(&dest)).unwrap();
         assert_eq!(loaded, s);
         assert_eq!(loaded.downloaded(), 20);
+        let old = serde_json::to_vec_pretty(&s).unwrap();
+        let compact = std::fs::read(state_path(&dest)).unwrap();
+        println!("Resume bytes {} -> {}", old.len(), compact.len());
+        assert!(compact.len() < old.len());
+        std::fs::write(state_path(&dest), old).unwrap();
+        assert_eq!(ResumeState::load(&state_path(&dest)).unwrap(), s);
     }
 
     const LM: &str = "Wed, 21 Oct 2015 07:28:00 GMT";

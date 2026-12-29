@@ -3791,7 +3791,7 @@ async fn receive(
     });
     // Written and committed up to `pos`; `buf` holds claimed bytes not yet written.
     let mut pos = from;
-    let mut buf = Vec::with_capacity(BATCH);
+    let mut buf = Vec::new();
     let mut flushed_at = std::time::Instant::now();
     let started = std::time::Instant::now();
     // Time spent waiting for the disk (`flush`): a connection isn't slow for that (#361), it
@@ -3963,6 +3963,9 @@ async fn receive(
                 if let Some(g) = &mut grant {
                     g.accept(n)?;
                 }
+                if n > 0 && buf.capacity() == 0 {
+                    buf.reserve_exact(to.saturating_sub(pos).min(BATCH as u64).max(n) as usize);
+                }
                 buf.extend_from_slice(&chunk[..n as usize]);
                 ctx.shared.held.fetch_add(n, Ordering::Relaxed);
                 received += n;
@@ -4075,6 +4078,16 @@ fn should_shed(ctx: &Ctx, id: WorkerId, speed: u64, elapsed: Duration, at: u64) 
         && left as f64 / speed.max(1) as f64 > SHED_LEFT.as_secs_f64()
 }
 
+/// Return the worker's allocation after the blocking write. A delayed disk
+/// flush can grow it to many MiB, which should not stay resident afterwards.
+fn recycle_batch(mut data: Vec<u8>) -> Vec<u8> {
+    if data.capacity() > BATCH * 2 {
+        return Vec::new();
+    }
+    data.clear();
+    data
+}
+
 /// Write the claimed bytes in `buf` at `pos` and commit them. `Some(end)` when the segment is
 /// now complete.
 async fn flush(
@@ -4083,16 +4096,16 @@ async fn flush(
     pos: &mut u64,
     buf: &mut Vec<u8>,
 ) -> Result<Option<u64>, Error> {
-    let data = std::mem::replace(buf, Vec::with_capacity(BATCH));
+    let data = std::mem::take(buf);
     let n = data.len() as u64;
     if n > 0 {
         let file = ctx.file.clone();
         let at = *pos;
         let slow = ctx.opts.slow_flush.clone();
         let write_started = std::time::Instant::now();
-        let written = tokio::task::spawn_blocking(move || {
+        let (written, data) = tokio::task::spawn_blocking(move || {
             let _waits_for_flush = slow.as_ref().map(|s| s.gate.read().unwrap());
-            write_all_at(&file, at, &data)
+            (write_all_at(&file, at, &data), data)
         })
         .await
         .expect("writer panicked");
@@ -4105,6 +4118,7 @@ async fn flush(
         }
         ctx.shared.held.fetch_sub(n, Ordering::Relaxed);
         written?;
+        *buf = recycle_batch(data);
     }
     *pos += n;
     ctx.shared.conn(id, |c| c.downloaded += n);
@@ -4262,6 +4276,21 @@ async fn cancellable<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn regular_writes_reuse_storage_and_slow_disk_spikes_are_released() {
+        let data = vec![42; BATCH];
+        let address = data.as_ptr();
+        let mut buf = recycle_batch(data);
+        assert!(buf.is_empty());
+        buf.extend_from_slice(&[1, 2, 3]);
+        assert_eq!(buf.as_ptr(), address);
+        assert_eq!(buf, [1, 2, 3]);
+        assert_eq!(
+            recycle_batch(Vec::with_capacity(2 * BATCH + 1)).capacity(),
+            0
+        );
+    }
 
     #[test]
     fn pages_lead_on_as_browsers_read_them() {

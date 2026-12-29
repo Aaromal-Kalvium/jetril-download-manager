@@ -275,7 +275,7 @@ fn encode(
     // The secrets as the disk keeps them: keychain references, or sealed (secrets.rs, #44).
     let settings = &settings.for_disk();
     crate::secrets::prepared(|| {
-        serde_json::to_vec_pretty(&ListRef {
+        serde_json::to_vec(&ListRef {
             version: VERSION,
             next_id,
             // A private window's downloads live in memory only, as the browser keeps them.
@@ -480,6 +480,13 @@ mod tests {
         let loaded = t.elapsed();
         println!("first read of the new file (an antivirus may scan it): {first_read:?}");
         assert_eq!(back.items.len(), 6000);
+        assert!(back.items.iter().all(|i| i.quota_previous.is_none()));
+        let old =
+            serde_json::to_vec_pretty(&serde_json::from_slice::<serde_json::Value>(&json).unwrap())
+                .unwrap();
+        println!("Playlist bytes {} -> {}", old.len(), json.len());
+        assert!(json.len() < old.len());
+        assert_eq!(parse_bytes(&old).unwrap().items.len(), 6000);
         println!(
             "6000 downloads: {} KB, encoded in {encoded:?}, written in {written:?}; parsed in {parsed:?}, loaded (parse and checks) in {loaded:?}",
             json.len() / 1024

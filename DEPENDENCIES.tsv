@@ -446,7 +446,7 @@ ring	0.17.14	Apache-2.0 AND ISC	registry+https://github.com/rust-lang/crates.io-
 ringbuf	0.5.3	MIT OR Apache-2.0	registry+https://github.com/rust-lang/crates.io-index
 rlimit	0.11.0	MIT	registry+https://github.com/rust-lang/crates.io-index
 rmcp	3.9.0	Apache-2.0	registry+https://github.com/rust-lang/crates.io-index
-rmcp-macros	3.13.0	Apache-2.0	registry+https://github.com/rust-lang/crates.io-index
+rmcp-macros	3.9.0	Apache-2.0	registry+https://github.com/rust-lang/crates.io-index
 roxmltree	0.20.0	MIT OR Apache-2.0	registry+https://github.com/rust-lang/crates.io-index
 rquickjs	0.15.0	MIT	registry+https://github.com/rust-lang/crates.io-index
 rquickjs-core	0.15.0	MIT	registry+https://github.com/rust-lang/crates.io-index

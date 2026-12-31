@@ -1,4 +1,15 @@
-# Dependency review · 15 December 2026
+# Preview 33 dependency review · 31 December 2026
+
+Cargo audit checked 884 dependencies in the root lockfile. The initial scan
+reported RUSTSEC-2026-0724, RUSTSEC-2026-0740 and RUSTSEC-2026-0741.
+The lockfile now selects zbus and zbus_macros 5.19.2, zvariant 5.15.2
+and zvariant_utils 4.2.1. The repeat scan reported zero known vulnerabilities
+and four maintenance warnings for chrono, zbus_names, zvariant and
+zvariant_derive. Only chrono appeared in the Windows x64 desktop and
+bridge dependency tree. The development profiler has a separate lockfile
+and does not ship with the Windows binaries.
+
+## Historical review · 15 December 2026
 
 Preview 26 removes the GTK dependency chain containing glib 0.18.5 (GHSA-wrw7-89jp-8q8g) from Cargo.lock. See vendor/drag-windows for the Windows-only drag implementation. The scan counts below describe the older snapshot. Recheck the current lockfile in CI and the vendored source separately.
 

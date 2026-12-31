@@ -1,8 +1,8 @@
-# Jetril Link Grabber 1.6.0
+# Jetril Link Grabber 1.6.1
 
-Collect links from a page in Chrome or Edge and review them in Jetril for Windows Preview 32. Exit older copies from the system tray and run the Preview 32 installer to register the helper for this Windows account.
+Collect links from a page in Chrome or Edge and review them in Jetril for Windows Preview 33. Exit older copies from the system tray and run the Preview 33 installer to register the helper for this Windows account.
 
-1. Extract Jetril-Link-Grabber-1.6.0.zip into a permanent folder. Keep that folder after installation.
+1. Extract Jetril-Link-Grabber-1.6.1.zip into a permanent folder. Keep that folder after installation.
 2. Open chrome://extensions or edge://extensions and enable Developer mode.
 3. Click **Load unpacked** and choose the extracted folder containing manifest.json. Pin Jetril Link Grabber.
 4. Visit a normal web page. Optionally highlight a group of links before clicking the extension. Highlighted links start selected.
@@ -22,7 +22,7 @@ From the repository root, install Python Playwright and its Chromium browser. Ru
 
 Distributed under the included GPL license.
 
-After manual verification, try **Retry site** to recheck blocked links on that site. If you have fresh direct links for an existing Preview 32 review, use **Copy links** and then **Paste matching links** in the desktop review. Only unique filenames match. Review the addresses and check the files you want. Use **Paste direct link** for an individual opaque URL. Session cookies stay in the browser. Scripts, blob URLs and protected streams may require downloading in the browser.
+After manual verification, try **Retry site** to recheck blocked links on that site. If you have fresh direct links for an existing Preview 33 review, use **Copy links** and then **Paste matching links** in the desktop review. Only unique filenames match. Review the addresses and check the files you want. Use **Paste direct link** for an individual opaque URL. Session cookies stay in the browser. Scripts, blob URLs and protected streams may require downloading in the browser.
 
 ## Optional click capture
 
